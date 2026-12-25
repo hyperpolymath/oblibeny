@@ -140,7 +140,7 @@ faithful to `staticTrace`.
 [source,bash]
 ----
 just build          # dune build
-just test           # 27-test conformance suite
+just test           # 32-test conformance suite
 just ci             # lint + test + zig-ffi-check + escape-hatch guard
 just proofs         # Idris2 ABI + Lang.* type-check (needs idris2 0.7.0)
 just demo           # golden path with --dump-trace
