@@ -460,6 +460,77 @@ let test_echo_memory_bounded () =
     16 (Static_analyzer.estimate_memory prog)
 
 (* ============================================================================
+   TEST: Static resource bounds cover what the evaluator does
+   ============================================================================ *)
+
+(* Every loop body below starts with a checkpoint, so the number of checkpoint
+   entries in the trace is the number of iterations that ran. *)
+let iterations_run prog =
+  let (_, trace) = Eval.eval_program prog in
+  List.length (List.filter
+    (fun (e : Trace.entry) -> e.operation = "checkpoint") (Trace.to_list trace))
+
+let check_bound msg expected src =
+  let prog = parse_ok src in
+  let bound = Static_analyzer.max_iterations_program prog in
+  Alcotest.(check int64) msg expected bound;
+  Alcotest.(check bool) (msg ^ ": covers the run") true
+    (Int64.compare (Int64.of_int (iterations_run prog)) bound <= 0)
+
+let test_bound_counts_loops_in_callees () =
+  check_bound "10 calls of a 10-iteration function" 110L {|
+fn work() -> () {
+  for i in 0..10 { checkpoint("inner"); }
+}
+fn main() -> () {
+  for i in 0..10 { checkpoint("outer"); work(); }
+}
+|}
+
+let test_bound_reversed_range_is_empty () =
+  check_bound "a reversed range does not cancel a real loop" 5L {|
+fn main() -> () {
+  for i in 10..0 { checkpoint("never"); }
+  for i in 0..5 { checkpoint("runs"); }
+}
+|}
+
+let test_bound_saturates () =
+  let prog = parse_ok {|
+fn main() -> () {
+  for i in 0..4294967296 {
+    for j in 0..4294967296 { checkpoint("x"); }
+  }
+}
+|} in
+  Alcotest.(check int64) "an overflowing bound saturates" Int64.max_int
+    (Static_analyzer.max_iterations_program prog)
+
+let test_analyze_recursive_program_ends () =
+  let prog = program_with_functions [
+    ("loops", [], [
+      mk_stmt Location.dummy (SExpr (mk_expr Location.dummy (ECall ("loops", []))));
+    ]);
+    ("main", [], []);
+  ] in
+  let result = Static_analyzer.analyze prog in
+  Alcotest.(check bool) "recursion is rejected" false result.is_valid;
+  Alcotest.(check int) "no static call depth" max_int result.max_call_depth;
+  Alcotest.(check int64) "no static iteration bound" Int64.max_int
+    result.max_loop_iterations
+
+let test_for_range_counts_in_int64 () =
+  (* 2^62 does not fit in an OCaml int. *)
+  let prog = parse_ok {|
+fn main() -> () {
+  let mut seen: i64 = 0;
+  for i in 4611686018427387904..4611686018427387905 { seen = i; }
+  assert_invariant(seen == 4611686018427387904, "loop variable is exact");
+}
+|} in
+  ignore (Eval.eval_program prog)
+
+(* ============================================================================
    TEST SUITE
    ============================================================================ *)
 
@@ -482,6 +553,13 @@ let () =
       Alcotest.test_case "incr/decr reversible" `Quick test_eval_incr_decr_reversible;
       Alcotest.test_case "swap reversible" `Quick test_eval_swap_reversible;
       Alcotest.test_case "xor self-inverse" `Quick test_eval_xor_self_inverse;
+    ];
+    "resource-bounds", [
+      Alcotest.test_case "loops in callees are counted" `Quick test_bound_counts_loops_in_callees;
+      Alcotest.test_case "reversed range is empty" `Quick test_bound_reversed_range_is_empty;
+      Alcotest.test_case "overflowing bound saturates" `Quick test_bound_saturates;
+      Alcotest.test_case "analysis of a recursive program ends" `Quick test_analyze_recursive_program_ends;
+      Alcotest.test_case "for-range counts in int64" `Quick test_for_range_counts_in_int64;
     ];
     "echo-types", [
       Alcotest.test_case "echo program typechecks" `Quick test_echo_typechecks;

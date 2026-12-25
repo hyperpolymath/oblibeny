@@ -46,7 +46,7 @@ ocaml-files = 20
 zig-files = 5
 idris-files = 3
 vscode-extension = true
-ci-gate = "build + 27-test conformance suite + Idris2 ABI proof type-check + escape-hatch guard + Zig FFI build against commit-pinned liboqs + package-crypto end-to-end + repo-map/root-shape (ci.yml, PR #52 era + PR #137)"
+ci-gate = "build + 32-test conformance suite + Idris2 ABI proof type-check + escape-hatch guard + Zig FFI build against commit-pinned liboqs + package-crypto end-to-end + repo-map/root-shape (ci.yml, PR #52 era + PR #137)"
 
 # ---------------------------------------------------------------------------
 # Recent work landed on main since the previous STATE checkpoint

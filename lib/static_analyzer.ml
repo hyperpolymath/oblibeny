@@ -62,31 +62,86 @@ let rec eval_constant_expr = function
      | None -> None)
   | _ -> None
 
-(** Calculate maximum loop iterations in a program *)
-let rec max_iterations_stmt stmt =
+(** {2 Loop iteration bound}
+
+    [max_loop_iterations] is an upper bound on the number of loop iterations,
+    at every nesting level together, that one call of any function can run. It
+    counts loops inside called functions and inside block expressions, treats
+    an empty or reversed range as zero iterations, and saturates at
+    [Int64.max_int] instead of wrapping. *)
+
+let sat_add a b =
+  let s = Int64.add a b in
+  if s < 0L then Int64.max_int else s
+
+(** Both arguments must be non-negative. *)
+let sat_mul a b =
+  if a = 0L || b = 0L then 0L
+  else if a > Int64.div Int64.max_int b then Int64.max_int
+  else Int64.mul a b
+
+let range_iterations start end_ =
+  if Int64.compare end_ start <= 0 then 0L
+  else
+    let n = Int64.sub end_ start in
+    (* The difference of two int64 values can exceed int64. *)
+    if n < 0L then Int64.max_int else n
+
+let sum_with f = List.fold_left (fun acc x -> sat_add acc (f x)) 0L
+
+(** [callee name] is the bound for one call of [name]. *)
+let rec iterations_expr callee expr =
+  let go = iterations_expr callee in
+  match expr.expr_desc with
+  | ELiteral _ | EVar _ -> 0L
+  | ECall (name, args) -> sat_add (sum_with go args) (callee name)
+  | EBinop (_, a, b) | EIndex (a, b) | EEcho (a, b) -> sat_add (go a) (go b)
+  | EUnop (_, e) | EField (e, _) | EEchoVisible e | EEchoWitness e -> go e
+  | EIf (c, t, e) -> sat_add (go c) (max (go t) (go e))
+  | EBlock (stmts, final) ->
+    sat_add (iterations_stmts callee stmts)
+      (match final with Some e -> go e | None -> 0L)
+  | EStruct (_, fields) -> sum_with (fun (_, e) -> go e) fields
+
+and iterations_stmt callee stmt =
+  let expr = iterations_expr callee in
   match stmt.stmt_desc with
   | SForRange (_, start, end_, body) ->
-    let iterations = Int64.sub end_ start in
-    let body_iters = List.fold_left (fun acc s ->
-      Int64.add acc (max_iterations_stmt s)
-    ) 0L body in
-    Int64.mul iterations (Int64.add 1L body_iters)
-  | SIf (_, then_stmts, else_stmts) ->
-    let then_max = List.fold_left (fun acc s -> Int64.add acc (max_iterations_stmt s)) 0L then_stmts in
-    let else_max = List.fold_left (fun acc s -> Int64.add acc (max_iterations_stmt s)) 0L else_stmts in
-    max then_max else_max
-  | SLet (_, _, _) | SLetMut (_, _, _) | SAssign (_, _) | SExpr _ -> 0L
-  | SReturn _ | SSwap _ | SCheckpoint _ -> 0L
-  | SIncr _ | SDecr _ | SXorAssign _ | STrace _ | SAssertInvariant _ -> 0L
+    sat_mul (range_iterations start end_)
+      (sat_add 1L (iterations_stmts callee body))
+  | SIf (c, t, e) ->
+    sat_add (expr c) (max (iterations_stmts callee t) (iterations_stmts callee e))
+  | SLet (_, _, e) | SLetMut (_, _, e) | SAssign (_, e) | SExpr e
+  | SReturn (Some e) | SIncr (_, e) | SDecr (_, e) | SXorAssign (_, e)
+  | SAssertInvariant (e, _) -> expr e
+  | STrace (_, args) -> sum_with expr args
+  | SReturn None | SSwap _ | SCheckpoint _ -> 0L
 
+and iterations_stmts callee stmts = sum_with (iterations_stmt callee) stmts
+
+(** A recursive program has no static bound, so it reports [Int64.max_int].
+    Such a program is not valid constrained form. *)
 let max_iterations_program program =
-  List.fold_left (fun acc decl ->
+  let bodies = List.fold_left (fun acc decl ->
     match decl.decl_desc with
-    | DFunction { body; _ } ->
-      let func_iters = List.fold_left (fun acc s -> Int64.add acc (max_iterations_stmt s)) 0L body in
-      max acc func_iters
+    | DFunction { name; body; _ } -> StringMap.add name body acc
     | _ -> acc
-  ) 0L program.declarations
+  ) StringMap.empty program.declarations in
+  let known = Hashtbl.create 16 in
+  let rec bound name =
+    match Hashtbl.find_opt known name with
+    | Some (Some n) -> n
+    | Some None -> Int64.max_int  (* still being computed: recursion *)
+    | None ->
+      match StringMap.find_opt name bodies with
+      | None -> 0L
+      | Some body ->
+        Hashtbl.replace known name None;
+        let n = iterations_stmts bound body in
+        Hashtbl.replace known name (Some n);
+        n
+  in
+  StringMap.fold (fun name _ acc -> max acc (bound name)) bodies 0L
 
 (** Calculate maximum call depth *)
 let rec call_depth_expr expr funcs =
@@ -126,7 +181,13 @@ and call_depth_stmt stmt funcs =
   | STrace (_, args) -> List.fold_left (fun acc e -> max acc (call_depth_expr e funcs)) 0 args
   | SAssertInvariant (e, _) -> call_depth_expr e funcs
 
+(** Largest call depth of any function. A recursive program has no static
+    depth, so it reports [max_int]; without that check the fixpoint below
+    would never end. *)
 let calculate_call_depth program =
+  if Constrained_check.find_cycles (Constrained_check.build_call_graph program) <> []
+  then max_int
+  else
   (* Build map of function name -> max call depth *)
   let build_depth_map () =
     let depths = ref StringMap.empty in

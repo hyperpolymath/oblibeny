@@ -211,10 +211,16 @@ and eval_stmt state env stmt =
     Trace.append state.trace ~op:"for_range_start"
       ~inputs:[Trace.VRef var; Trace.VInt start_val; Trace.VInt end_val]
       ~outputs:[];
-    for i = Int64.to_int start_val to Int64.to_int end_val - 1 do
-      Hashtbl.replace env.mutable_vars var (ref (VInt (Int64.of_int i)));
-      List.iter (eval_stmt state env) body
-    done;
+    (* Count in int64: [Int64.to_int] drops the top bit, which can turn an
+       empty range into one of 2^62 iterations. *)
+    let rec iterate i =
+      if Int64.compare i end_val < 0 then begin
+        Hashtbl.replace env.mutable_vars var (ref (VInt i));
+        List.iter (eval_stmt state env) body;
+        iterate (Int64.succ i)
+      end
+    in
+    iterate start_val;
     Trace.append state.trace ~op:"for_range_end"
       ~inputs:[Trace.VRef var]
       ~outputs:[]

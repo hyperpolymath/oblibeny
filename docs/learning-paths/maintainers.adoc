@@ -18,7 +18,7 @@ what a maintainer actually does in a normal week.
 
 |CI
 |`.github/workflows/ci.yml`
-|OCaml build + 27-test conformance suite (`dune runtest`); Zig FFI compile gate; Idris2 0.7.0 proof type-check (`idris2 --build src/abi/oblibeny-abi.ipkg`) + the escape-hatch grep (`believe_me`/`postulate`/`assert_total`/`partial`/holes).
+|OCaml build + 32-test conformance suite (`dune runtest`); Zig FFI compile gate; Idris2 0.7.0 proof type-check (`idris2 --build src/abi/oblibeny-abi.ipkg`) + the escape-hatch grep (`believe_me`/`postulate`/`assert_total`/`partial`/holes).
 
 |Governance
 |`governance.yml` → standards reusable
