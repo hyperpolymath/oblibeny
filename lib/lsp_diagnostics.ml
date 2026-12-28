@@ -5,23 +5,30 @@
 
 open Lsp_protocol
 
+(** Convert a position in [text] to an LSP one.  The lexer counts lines and
+    columns from 1 and columns in bytes; LSP counts from 0 and, unless another
+    encoding is negotiated, in UTF-16 code units. *)
+let lsp_position text (pos : Location.position) : position =
+  let rec units_until offset i units =
+    if i >= offset then units
+    else
+      let char = String.get_utf_8_uchar text i in
+      units_until offset (i + Uchar.utf_decode_length char)
+        (units + Uchar.utf_16_byte_length (Uchar.utf_decode_uchar char) / 2)
+  in
+  let line_start = pos.pos_offset - (pos.pos_col - 1) in
+  { line = pos.pos_line - 1;
+    character = units_until pos.pos_offset line_start 0 }
+
 (** Convert oblibeny location to LSP range *)
-let location_to_range (loc : Location.t) : range =
-  {
-    start_pos = {
-      line = loc.loc_start.pos_line - 1;  (* LSP is 0-indexed *)
-      character = loc.loc_start.pos_col - 1;
-    };
-    end_pos = {
-      line = loc.loc_end.pos_line - 1;
-      character = loc.loc_end.pos_col - 1;
-    };
-  }
+let location_to_range text (loc : Location.t) : range =
+  { start_pos = lsp_position text loc.loc_start;
+    end_pos = lsp_position text loc.loc_end }
 
 (** Convert oblibeny error to LSP diagnostic *)
-let error_to_diagnostic (err : Errors.diagnostic) : lsp_diagnostic =
+let error_to_diagnostic text (err : Errors.diagnostic) : lsp_diagnostic =
   {
-    range = location_to_range err.location;
+    range = location_to_range text err.location;
     severity = (match err.severity with
       | Errors.Error -> LspError
       | Errors.Warning -> LspWarning
@@ -38,7 +45,7 @@ let get_diagnostics (_uri : string) (text : string) : lsp_diagnostic list =
   (match Parse.parse_located text with
    | Error (msg, loc) ->
      diagnostics := {
-       range = location_to_range loc;
+       range = location_to_range text loc;
        severity = LspError;
        message = msg;
        source = Some "oblibeny-parser";
@@ -48,7 +55,7 @@ let get_diagnostics (_uri : string) (text : string) : lsp_diagnostic list =
      (match Typecheck.typecheck_program program with
       | Ok () -> ()
       | Error type_errors ->
-        let type_diags = List.map error_to_diagnostic type_errors.items in
+        let type_diags = List.map (error_to_diagnostic text) type_errors.items in
         diagnostics := type_diags @ !diagnostics);
 
      (* Try constrained form validation *)
@@ -65,7 +72,7 @@ let get_diagnostics (_uri : string) (text : string) : lsp_diagnostic list =
        | None -> None
        | Some loc ->
          Some {
-           range = location_to_range loc;
+           range = location_to_range text loc;
            severity = LspWarning;
            message = Constrained_check.format_violation v;
            source = Some "oblibeny-constrained";

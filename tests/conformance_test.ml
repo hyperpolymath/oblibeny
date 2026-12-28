@@ -798,6 +798,22 @@ let test_lsp_range () =
       (d.range.end_pos.line, d.range.end_pos.character)
   | ds -> Alcotest.failf "expected one diagnostic, got %d" (List.length ds)
 
+let test_lsp_range_is_utf16 () =
+  let start_and_end src =
+    match Lsp_diagnostics.get_diagnostics "file:///t.obl" src with
+    | [ d ] ->
+      ((d.range.start_pos.line, d.range.start_pos.character),
+       (d.range.end_pos.line, d.range.end_pos.character))
+    | ds -> Alcotest.failf "expected one diagnostic, got %d" (List.length ds) in
+  let check = Alcotest.(check (pair position position)) in
+  check "ASCII" ((0, 32), (0, 33))
+    (start_and_end "fn main() -> () { /*e*/ let x = ; }");
+  check "two bytes, one unit" ((0, 32), (0, 33))
+    (start_and_end "fn main() -> () { /*é*/ let x = ; }");
+  check "four bytes, two units" ((1, 16), (1, 17))
+    (start_and_end "/* é */ fn main() -> () {\n  /*😀*/ let x = ; }");
+  check "type error" ((0, 32), (0, 40))
+    (start_and_end "fn main() -> () { /*é*/ let x = 1 + true; }")
 
 (* ============================================================================
    TEST SUITE
@@ -859,6 +875,7 @@ let () =
       Alcotest.test_case "syntax errors" `Quick test_syntax_error_location;
       Alcotest.test_case "recursion" `Quick test_recursion_location;
       Alcotest.test_case "language server range" `Quick test_lsp_range;
+      Alcotest.test_case "language server range is in UTF-16" `Quick test_lsp_range_is_utf16;
     ];
     "echo-types", [
       Alcotest.test_case "echo program typechecks" `Quick test_echo_typechecks;
