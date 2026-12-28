@@ -531,6 +531,161 @@ fn main() -> () {
   ignore (Eval.eval_program prog)
 
 (* ============================================================================
+   TEST: Type soundness -- what the checker accepts, the evaluator can run
+   ============================================================================ *)
+
+let accepts msg src =
+  match Typecheck.typecheck_program (parse_ok src) with
+  | Ok () -> ()
+  | Error diags ->
+    Alcotest.failf "%s: rejected: %s" msg
+      (String.concat "; "
+         (List.map (fun (d : Errors.diagnostic) -> d.message) diags.Errors.items))
+
+let rejects msg src =
+  match Typecheck.typecheck_program (parse_ok src) with
+  | Ok () -> Alcotest.failf "%s: accepted" msg
+  | Error _ -> ()
+
+(* Accepted, and [main] returns this integer. *)
+let returns msg expected src =
+  accepts msg src;
+  match Eval.eval_program (parse_ok src) with
+  | (Eval.VInt n, _) -> Alcotest.(check int64) msg expected n
+  | (v, _) -> Alcotest.failf "%s: got %s" msg (Eval.show_value v)
+
+let test_return_types () =
+  rejects "wrong return type" "fn f() -> i64 { return true; } fn main() -> () { }";
+  rejects "bare return from a non-unit function"
+    "fn f() -> i64 { return; } fn main() -> () { }";
+  rejects "value returned from a unit function" "fn main() -> () { return 1; }";
+  rejects "wrong type returned inside a nested block"
+    "fn f() -> i64 { for i in 0..3 { if true { return false; } } return 1; } \
+     fn main() -> () { }"
+
+let test_missing_return () =
+  rejects "no return at all" "fn f() -> i64 { } fn main() -> () { }";
+  rejects "return on one branch only"
+    "fn f(c: bool) -> i64 { if (c) { return 1; } } fn main() -> () { }";
+  rejects "a loop may run zero times"
+    "fn f() -> i64 { for i in 0..0 { return 1; } } fn main() -> () { }";
+  returns "return on both branches" 3L
+    "fn f(c: bool) -> i64 { if (c) { return 1; } else { return 2; } } \
+     fn main() -> i64 { return f(true) + f(false); }";
+  accepts "a unit function may fall off its end" "fn main() -> () { }"
+
+let test_loop_variable () =
+  returns "loop variable is readable" 10L
+    "fn main() -> i64 { let mut s = 0; for i in 0..5 { s = s + i; } return s; }";
+  rejects "loop variable is an i64"
+    "fn main() -> () { for i in 0..5 { let b: bool = i; } }";
+  rejects "loop variable is immutable"
+    "fn main() -> () { for i in 0..5 { i = 9; } }";
+  rejects "loop variable is gone after the loop"
+    "fn main() -> i64 { for i in 0..5 { } return i; }"
+
+let test_constants () =
+  returns "constants reach main, callees and later constants" 21L
+    "const A: i64 = 3; const B: i64 = A * 2 + 1; \
+     fn f() -> i64 { return B; } fn main() -> i64 { return A * f(); }";
+  returns "a local shadows a constant" 5L
+    "const A: i64 = 3; fn main() -> i64 { let A = 5; return A; }";
+  rejects "wrong type" "const A: i64 = true; fn main() -> () { }";
+  rejects "later constant" "const A: i64 = B; const B: i64 = 1; fn main() -> () { }";
+  rejects "call in a constant"
+    "fn f() -> i64 { return 1; } const A: i64 = f(); fn main() -> () { }";
+  rejects "block in a constant" "const A: () = { }; fn main() -> () { }";
+  rejects "assignment to a constant"
+    "const A: i64 = 1; fn main() -> () { A = 2; }"
+
+let test_immutable_let () =
+  let with_x decl use =
+    Printf.sprintf "fn main() -> () { %s x: i64 = 1; let mut y: i64 = 2; %s }" decl use in
+  List.iter (fun use ->
+    rejects ("let: " ^ use) (with_x "let" use);
+    accepts ("let mut: " ^ use) (with_x "let mut" use)
+  ) [ "x = 2;"; "incr(x, 1);"; "decr(x, 1);"; "x ^= 3;"; "swap(x, y);"; "swap(y, x);" ];
+  rejects "an immutable shadow hides a mutable binding"
+    "fn main() -> () { let mut x = 1; let x = 2; x = 3; }";
+  accepts "the outer mutable binding is back after the block"
+    "fn main() -> () { let mut x = 1; if true { let x = 2; } x = 3; }"
+
+let test_block_scope () =
+  returns "a let in an if body does not leak" 2L
+    "fn main() -> i64 { let x = 1; if true { let x = true; } return x + 1; }";
+  returns "a let in a block expression does not leak" 2L
+    "fn main() -> i64 { let x = 1; { let x = true; }; return x + 1; }";
+  returns "a let in a loop body does not leak" 2L
+    "fn main() -> i64 { let x = 1; for i in 0..3 { let x = true; } return x + 1; }";
+  returns "a loop variable does not overwrite an outer one" 7L
+    "fn main() -> i64 { let i = 7; for i in 0..3 { } return i; }";
+  returns "assignment inside a block reaches the outer variable" 4L
+    "fn main() -> i64 { let mut x = 1; if true { x = 4; let x = 9; } return x; }"
+
+let test_struct_literals () =
+  rejects "unknown field"
+    "struct P { a: i64 } fn main() -> () { let p = P { a: 1, zz: 2 }; }";
+  rejects "field given twice"
+    "struct P { a: i64 } fn main() -> () { let p = P { a: 1, a: 2 }; }"
+
+let test_main_has_no_parameters () =
+  rejects "nothing supplies them" "fn main(n: i64) -> i64 { return n; }"
+
+(* A non-copyable echo is consumed exactly once, on every path. *)
+let cargo body =
+  "struct Cargo { id: i64 } \
+   fn sink(e: echo[Cargo, i64]) -> i64 { return echo_visible(e); } " ^ body
+
+let test_echo_linear_swap () =
+  rejects "swap does not refresh a used echo" (cargo
+    "fn main() -> i64 { \
+       let mut a = echo(Cargo { id: 1 }, 10); let mut b = echo(Cargo { id: 2 }, 20); \
+       let x = echo_visible(a); swap(a, b); return x + echo_visible(b); }");
+  returns "the unused echo is usable under its new name" 30L (cargo
+    "fn main() -> i64 { \
+       let mut a = echo(Cargo { id: 1 }, 10); let mut b = echo(Cargo { id: 2 }, 20); \
+       let x = echo_visible(a); swap(a, b); return x + echo_visible(a); }")
+
+let test_echo_linear_return () =
+  rejects "early return drops a live echo" (cargo
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); \
+       if true { return 0; } return echo_visible(a); }");
+  returns "each path consumes it once" 10L (cargo
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); \
+       if true { return echo_visible(a); } return sink(a); }")
+
+let test_echo_linear_scopes () =
+  rejects "shadowing a live echo" (cargo
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); \
+       let a = echo(Cargo { id: 2 }, 20); return echo_visible(a); }");
+  returns "a new binding may reuse a consumed name" 30L (cargo
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); let x = echo_visible(a); \
+       let a = echo(Cargo { id: 2 }, 20); return x + echo_visible(a); }");
+  rejects "an inner shadow does not refresh the outer echo" (cargo
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); let x = echo_visible(a); \
+       if true { let a = echo(Cargo { id: 2 }, 20); let y = echo_visible(a); } \
+       return x + echo_visible(a); }");
+  rejects "dropped by a parameter" (cargo
+    "fn drop(e: echo[Cargo, i64]) -> () { } \
+     fn main() -> () { drop(echo(Cargo { id: 1 }, 10)); }");
+  rejects "dropped by an expression statement" (cargo
+    "fn main() -> () { echo(Cargo { id: 1 }, 10); }");
+  rejects "consumed on one path only" (cargo
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); \
+       if true { let x = echo_visible(a); } return 0; }")
+
+let test_echo_linear_loops () =
+  rejects "dropped by every iteration" (cargo
+    "fn main() -> () { for i in 0..3 { let a = echo(Cargo { id: 1 }, 10); } }");
+  rejects "overwritten by the next iteration" (cargo
+    "fn main() -> i64 { let mut a = echo(Cargo { id: 1 }, 10); let x = echo_visible(a); \
+       for i in 0..3 { a = echo(Cargo { id: 2 }, 20); } return echo_visible(a); }");
+  returns "consumed then replaced in each iteration" 40L (cargo
+    "fn main() -> i64 { let mut a = echo(Cargo { id: 1 }, 10); let mut s = 0; \
+       for i in 0..3 { s = s + echo_visible(a); a = echo(Cargo { id: 2 }, 10); } \
+       return s + echo_visible(a); }")
+
+(* ============================================================================
    TEST SUITE
    ============================================================================ *)
 
@@ -560,6 +715,20 @@ let () =
       Alcotest.test_case "overflowing bound saturates" `Quick test_bound_saturates;
       Alcotest.test_case "analysis of a recursive program ends" `Quick test_analyze_recursive_program_ends;
       Alcotest.test_case "for-range counts in int64" `Quick test_for_range_counts_in_int64;
+    ];
+    "type-soundness", [
+      Alcotest.test_case "return types are checked" `Quick test_return_types;
+      Alcotest.test_case "missing return is rejected" `Quick test_missing_return;
+      Alcotest.test_case "loop variable" `Quick test_loop_variable;
+      Alcotest.test_case "constants" `Quick test_constants;
+      Alcotest.test_case "let is immutable" `Quick test_immutable_let;
+      Alcotest.test_case "blocks have their own scope" `Quick test_block_scope;
+      Alcotest.test_case "struct literals" `Quick test_struct_literals;
+      Alcotest.test_case "main has no parameters" `Quick test_main_has_no_parameters;
+      Alcotest.test_case "linear echo: swap" `Quick test_echo_linear_swap;
+      Alcotest.test_case "linear echo: early return" `Quick test_echo_linear_return;
+      Alcotest.test_case "linear echo: scopes" `Quick test_echo_linear_scopes;
+      Alcotest.test_case "linear echo: loops" `Quick test_echo_linear_loops;
     ];
     "echo-types", [
       Alcotest.test_case "echo program typechecks" `Quick test_echo_typechecks;

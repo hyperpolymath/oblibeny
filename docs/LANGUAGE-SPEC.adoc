@@ -161,6 +161,24 @@ constrained checker
 See link:CONTRACTILES.adoc[docs/CONTRACTILES.adoc] for the full formal
 contracts (E-series and A-series).
 
+==== 3.5 Names, scope and returns
+
+* A `+let+` binding, a loop variable and a `+const+` are immutable. Only
+`+let mut+` bindings and function parameters can be assigned or passed to
+`+incr+`, `+decr+`, `+swap+` and `+^=+`.
+* A binding lasts until the end of its block. A binding of the same name
+in an inner block hides the outer one and does not change it.
+* A loop variable has type `+i64+`.
+* A `+const+` may use literals, operators and earlier constants, but not
+calls or blocks.
+* A function that returns a non-unit type must return on every path. A
+`+return+` inside a `+for+` does not count, because the loop may run zero
+times.
+* `+main+` takes no parameters.
+* A non-copyable echo must be consumed exactly once on every path. It is
+dropped, which is an error, if it is still unconsumed at a `+return+`, at
+the end of the function, or at the end of a loop iteration that bound it.
+
 === 4. Reversible Operations
 
 ==== 4.1 Operations with Inverses
