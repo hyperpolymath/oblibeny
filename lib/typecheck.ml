@@ -219,23 +219,35 @@ let find_mutable env name loc =
         name, loc));
   b
 
-(** Whether control never reaches the end of these statements.  A loop may run
-    zero times, so a [return] inside one does not count. *)
+(** Whether control never reaches the end of these statements: something that is
+    always evaluated returns.  A loop may run zero times, so a [return] inside
+    one does not count. *)
 let rec always_returns stmts = List.exists stmt_returns stmts
 
 and stmt_returns stmt =
   match stmt.stmt_desc with
   | SReturn _ -> true
-  | SIf (_, then_stmts, else_stmts) ->
-    always_returns then_stmts && always_returns else_stmts
-  | SExpr e -> expr_returns e
-  | _ -> false
+  | SIf (cond, then_stmts, else_stmts) ->
+    expr_returns cond
+    || (always_returns then_stmts && always_returns else_stmts)
+  | SLet (_, _, e) | SLetMut (_, _, e) | SAssign (_, e) | SExpr e
+  | SIncr (_, e) | SDecr (_, e) | SXorAssign (_, e) | SAssertInvariant (e, _) ->
+    expr_returns e
+  | STrace (_, args) -> List.exists expr_returns args
+  | SForRange _ | SSwap _ | SCheckpoint _ -> false
 
 and expr_returns expr =
   match expr.expr_desc with
-  | EBlock (stmts, _) -> always_returns stmts
-  | EIf (_, then_e, else_e) -> expr_returns then_e && expr_returns else_e
-  | _ -> false
+  | ELiteral _ | EVar _ -> false
+  | EUnop (_, e) | EField (e, _) | EEchoVisible e | EEchoWitness e -> expr_returns e
+  | EBinop (_, e1, e2) | EIndex (e1, e2) | EEcho (e1, e2) ->
+    expr_returns e1 || expr_returns e2
+  | ECall (_, args) -> List.exists expr_returns args
+  | EStruct (_, fields) -> List.exists (fun (_, e) -> expr_returns e) fields
+  | EIf (cond, then_e, else_e) ->
+    expr_returns cond || (expr_returns then_e && expr_returns else_e)
+  | EBlock (stmts, value) ->
+    always_returns stmts || Option.fold ~none:false ~some:expr_returns value
 
 (** Check two alternatives from the same entry state and join the results.  A
     path that returned contributes nothing to what follows. *)
@@ -333,7 +345,7 @@ let rec infer_expr env expr =
   | ECall (name, args) ->
     (match Env.find_opt name env.functions with
      | Some (param_types, ret_type) ->
-       let arg_types = List.map (infer_expr env) args in
+       let arg_types = infer_operands env args in
        if List.length arg_types <> List.length param_types then
          raise (TypeError (
            Printf.sprintf "function %s expects %d arguments, got %d"
@@ -423,7 +435,7 @@ let rec infer_expr env expr =
            Printf.sprintf "a field of struct %s is given more than once" name,
            expr.expr_loc));
        (* Check types of provided fields *)
-       List.iter (fun (field_name, field_expr) ->
+       List.iter2 (fun field_name actual_t ->
          let expected_t = match List.assoc_opt field_name expected_fields with
            | Some t -> t
            | None ->
@@ -431,13 +443,12 @@ let rec infer_expr env expr =
                Printf.sprintf "struct %s has no field %s" name field_name,
                expr.expr_loc))
          in
-         let actual_t = infer_expr env field_expr in
          if not (types_equal expected_t actual_t) then
            raise (TypeError (
              Printf.sprintf "field %s: expected %s, got %s"
                field_name (format_type expected_t) (format_type actual_t),
              expr.expr_loc))
-       ) field_inits;
+       ) provided_names (infer_operands env (List.map snd field_inits));
        TStruct name
      | None ->
        raise (TypeError (
@@ -447,9 +458,9 @@ let rec infer_expr env expr =
   | EEcho (src, base) ->
     (* echo(source, base) : echo[A, B] where A = type of source, B = type of base.
        The residue retains the source witness alongside the surviving base value. *)
-    let a = infer_expr env src in
-    let b = infer_expr env base in
-    TEcho (a, b)
+    (match infer_operands env [src; base] with
+     | [a; b] -> TEcho (a, b)
+     | _ -> assert false)
 
   | EEchoVisible e ->
     (* The visible projection recovers the surviving base value (lossy direction). *)
@@ -468,6 +479,23 @@ let rec infer_expr env expr =
        raise (TypeError (
          Printf.sprintf "echo_witness requires an echo type, got %s" (format_type t),
          expr.expr_loc)))
+
+(** Infer operands from left to right.  An echo that was already evaluated is
+    live until the last operand is, so a [return] in a later one would drop it. *)
+and infer_operands env exprs =
+  let held = ref [] in
+  let types = List.map (fun e ->
+    let t = infer_expr env e in
+    if is_affine_echo t then begin
+      incr next_id;
+      held := !next_id :: !held;
+      echoes := { !echoes with
+        live = Ids.add !next_id ("(unnamed)", e.expr_loc) !echoes.live }
+    end;
+    t) exprs in
+  echoes := { !echoes with
+    live = List.fold_left (fun live id -> Ids.remove id live) !echoes.live !held };
+  types
 
 (** Check statements and return updated environment *)
 and check_stmts env stmts =
@@ -621,7 +649,7 @@ and check_stmt env stmt =
     env
 
   | STrace (_, args) ->
-    List.iter (fun arg -> ignore (infer_expr env arg)) args;
+    ignore (infer_operands env args);
     env
 
   | SCheckpoint _ -> env
