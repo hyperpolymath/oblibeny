@@ -392,7 +392,9 @@ stmt        ::= let_stmt | assign | for_loop | if_stmt | expr_stmt
 let_stmt    ::= "let" "mut"? IDENT ":" type "=" expr ";"
 assign      ::= IDENT "=" expr ";"
 for_loop    ::= "for" IDENT "in" INT ".." INT "{" stmt* "}"
-if_stmt     ::= "if" expr "{" stmt* "}" ("else" "{" stmt* "}")?
+if_stmt     ::= "if" cond block ("else" (block | if_stmt))?
+block       ::= "{" stmt* expr? "}"      -- expr is the value of the block
+cond        ::= expr                     -- a struct literal needs parentheses
 
 reversible_op ::= "incr" "(" IDENT "," expr ")"
                 | "decr" "(" IDENT "," expr ")"
@@ -403,6 +405,6 @@ trace_op    ::= "trace" "(" STRING ("," expr)* ")"
               | "checkpoint" "(" STRING ")"
               | "assert_invariant" "(" expr "," STRING ")"
 
-expr        ::= INT | BOOL | IDENT | binop | call
+expr        ::= INT | BOOL | IDENT | binop | call | if_stmt | block
 type        ::= "i32" | "i64" | "u32" | "u64" | "bool" | "()"
 ----
