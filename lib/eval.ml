@@ -27,7 +27,7 @@ type value =
   [@@deriving show]
 
 type env = {
-  vars: value Env.t;
+  vars: value Env.t;  (** Constants; every other binding is in [mutable_vars] *)
   mutable_vars: (string, value ref) Hashtbl.t;
   functions: (string list * stmt list) Env.t;
 }
@@ -117,7 +117,7 @@ let rec eval_expr state env expr =
     let arg_values = List.map (eval_expr state env) args in
     (match Env.find_opt name env.functions with
      | Some (params, body) ->
-       let call_env = { env with vars = Env.empty; mutable_vars = Hashtbl.create 8 } in
+       let call_env = { env with mutable_vars = Hashtbl.create 8 } in
        List.iter2 (fun p v ->
          Hashtbl.add call_env.mutable_vars p (ref v)
        ) params arg_values;
@@ -138,8 +138,8 @@ let rec eval_expr state env expr =
      | _ -> raise (EvalError "if condition must be bool"))
 
   | EBlock (stmts, final) ->
-    List.iter (eval_stmt state env) stmts;
-    (match final with Some e -> eval_expr state env e | None -> VUnit)
+    in_scope state env stmts (fun () ->
+      match final with Some e -> eval_expr state env e | None -> VUnit)
 
   | EIndex (arr, idx) ->
     let arr_v = eval_expr state env arr in
@@ -176,6 +176,22 @@ let rec eval_expr state env expr =
      | VEcho (src_v, _) -> src_v
      | _ -> raise (EvalError "echo_witness requires an echo value"))
 
+(** Run a block, then [final], then drop the block's own bindings: [Hashtbl.add]
+    hides an outer binding of the same name and [Hashtbl.remove] restores it.
+    A [return] needs no clean-up, because it leaves the whole function. *)
+and in_scope : 'a. state -> env -> stmt list -> (unit -> 'a) -> 'a =
+  fun state env stmts final ->
+    List.iter (eval_stmt state env) stmts;
+    let result = final () in
+    List.iter (fun stmt ->
+      match stmt.stmt_desc with
+      | SLet (name, _, _) | SLetMut (name, _, _) -> Hashtbl.remove env.mutable_vars name
+      | _ -> ()
+    ) stmts;
+    result
+
+and eval_block state env stmts = in_scope state env stmts (fun () -> ())
+
 and eval_stmt state env stmt =
   match stmt.stmt_desc with
   | SLet (name, _, init) ->
@@ -203,8 +219,8 @@ and eval_stmt state env stmt =
   | SIf (cond, then_stmts, else_stmts) ->
     let cond_v = eval_expr state env cond in
     (match cond_v with
-     | VBool true -> List.iter (eval_stmt state env) then_stmts
-     | VBool false -> List.iter (eval_stmt state env) else_stmts
+     | VBool true -> eval_block state env then_stmts
+     | VBool false -> eval_block state env else_stmts
      | _ -> raise (EvalError "if condition must be bool"))
 
   | SForRange (var, start_val, end_val, body) ->
@@ -215,8 +231,9 @@ and eval_stmt state env stmt =
        empty range into one of 2^62 iterations. *)
     let rec iterate i =
       if Int64.compare i end_val < 0 then begin
-        Hashtbl.replace env.mutable_vars var (ref (VInt i));
-        List.iter (eval_stmt state env) body;
+        Hashtbl.add env.mutable_vars var (ref (VInt i));
+        eval_block state env body;
+        Hashtbl.remove env.mutable_vars var;
         iterate (Int64.succ i)
       end
     in
@@ -305,6 +322,15 @@ let eval_program program =
       state.env <- { state.env with
         functions = Env.add name (param_names, body) state.env.functions
       }
+    | _ -> ()
+  ) program.declarations;
+
+  (* Evaluate constants in order; each sees only earlier ones *)
+  List.iter (fun decl ->
+    match decl.decl_desc with
+    | DConst { name; value; _ } ->
+      let v = eval_expr state state.env value in
+      state.env <- { state.env with vars = Env.add name v state.env.vars }
     | _ -> ()
   ) program.declarations;
 

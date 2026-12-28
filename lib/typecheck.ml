@@ -12,16 +12,26 @@ open Errors
 
 module Env = Map.Make(String)
 
+(** A variable binding.  [id] is unique per binding, so the echo discipline can
+    tell a binding from another one that shadows it. *)
+type binding = {
+  typ: typ;
+  is_mutable: bool;
+  id: int;
+}
+
 type type_env = {
-  vars: typ Env.t;
+  vars: binding Env.t;
   functions: (typ list * typ) Env.t;  (* (param types, return type) *)
   structs: (string * typ) list Env.t; (* struct name -> fields *)
+  return_type: typ;                   (* of the function being checked *)
 }
 
 let empty_env = {
   vars = Env.empty;
   functions = Env.empty;
   structs = Env.empty;
+  return_type = TPrim TUnit;
 }
 
 (** Type error exception *)
@@ -116,16 +126,6 @@ let is_comparable = function
   | TArray _ | TRef _ | TFun _ | TStruct _ | TTrace | TEcho _ -> false
 
 
-(* Names of non-copyable echo bindings that have already been used, mapped to
-   the location of that use.  Reset per function body. *)
-let affine_used : (string, Location.t) Hashtbl.t ref = ref (Hashtbl.create 16)
-let affine_reset () = affine_used := Hashtbl.create 16
-let affine_snapshot () = Hashtbl.copy !affine_used
-let affine_restore s = affine_used := s
-let affine_merge (other : (string, Location.t) Hashtbl.t) =
-  Hashtbl.iter (fun k v ->
-    if not (Hashtbl.mem !affine_used k) then Hashtbl.add !affine_used k v) other
-
 (* ==========================================================================
    OVERWRITE / DROP DISCIPLINE (non-copyable echoes are linear: exactly once)
 
@@ -138,36 +138,128 @@ let affine_merge (other : (string, Location.t) Hashtbl.t) =
    echo of what it loses".  Copyable echoes (e.g. echo[i64,i64]) are exempt,
    as are reversible primitives (incr/decr/swap/^=), which lose nothing.
 
-   [live_echoes] holds non-copyable echo bindings that are bound but not yet
-   consumed.  Binding adds; consuming (use/projection) removes; reassigning or
-   dropping one while still present is the forbidden loss.  Snapshotted across
-   branches like [affine_used].
-   ========================================================================== *)
-let live_echoes : (string, Location.t) Hashtbl.t ref = ref (Hashtbl.create 16)
-let live_reset () = live_echoes := Hashtbl.create 16
-let live_snapshot () = Hashtbl.copy !live_echoes
-let live_restore s = live_echoes := s
-let live_merge (other : (string, Location.t) Hashtbl.t) =
-  (* live after a branch join if live on either path (so a residue dropped on
-     one path is still flagged) *)
-  Hashtbl.iter (fun k v ->
-    if not (Hashtbl.mem !live_echoes k) then Hashtbl.add !live_echoes k v) other
-let live_bind name t loc =
-  if is_affine_echo t then Hashtbl.replace !live_echoes name loc
-let live_consume name = Hashtbl.remove !live_echoes name
+   Every non-copyable echo binding in scope is in one of two states:
 
-(** Record a use of [name : t]; raise if a non-copyable echo is used twice.
+     live   bound, residue not yet consumed
+     used   consumed; reading it again would duplicate the residue
+
+   Both are keyed by [binding.id], not by name, so a shadowing binding never
+   changes the state of the one it hides.  A binding still live when control
+   leaves the function has lost its residue, which is an error.
+   ========================================================================== *)
+
+module Ids = Map.Make(Int)
+
+type echo_state = {
+  live: (string * Location.t) Ids.t;  (* id -> name, where bound *)
+  used: Location.t Ids.t;             (* id -> where used *)
+}
+
+let no_echoes = { live = Ids.empty; used = Ids.empty }
+let echoes = ref no_echoes
+
+let live_bind name b loc =
+  if is_affine_echo b.typ then
+    echoes := { live = Ids.add b.id (name, loc) !echoes.live;
+                used = Ids.remove b.id !echoes.used }
+
+(** Join two alternative paths.  An echo consumed on one path only is both live
+    and used afterwards, so neither using nor dropping it is accepted. *)
+let join_echoes s1 s2 =
+  let either _ a _ = Some a in
+  { live = Ids.union either s1.live s2.live;
+    used = Ids.union either s1.used s2.used }
+
+(** Record a use of [name]; raise if a non-copyable echo is used twice.
     A first use also consumes the live residue. *)
-let affine_use name t loc =
-  if is_affine_echo t then
-    match Hashtbl.find_opt !affine_used name with
-    | Some _ ->
+let affine_use name b loc =
+  if is_affine_echo b.typ then
+    if Ids.mem b.id !echoes.used then
       raise (TypeError (
         Printf.sprintf
           "echo value '%s' is affine and was already used; a non-copyable echo \
-           (%s) may be projected/used at most once" name (format_type t),
+           (%s) may be projected/used at most once" name (format_type b.typ),
         loc))
-    | None -> Hashtbl.add !affine_used name loc; live_consume name
+    else
+      echoes := { live = Ids.remove b.id !echoes.live;
+                  used = Ids.add b.id loc !echoes.used }
+
+(** Drop discipline: no residue may be live when control leaves the function. *)
+let check_nothing_dropped () =
+  match Ids.min_binding_opt !echoes.live with
+  | None -> ()
+  | Some (_, (name, loc)) ->
+    raise (TypeError (
+      Printf.sprintf
+        "non-copyable echo '%s' goes out of scope with its residue never \
+         consumed; project it (echo_visible/echo_witness) before it is \
+         dropped" name,
+      loc))
+
+let next_id = ref 0
+
+(** Bind [name] in [env], hiding any earlier binding of the same name *)
+let bind env name typ ~is_mutable loc =
+  incr next_id;
+  let b = { typ; is_mutable; id = !next_id } in
+  live_bind name b loc;
+  { env with vars = Env.add name b env.vars }
+
+let find_var env name loc =
+  match Env.find_opt name env.vars with
+  | Some b -> b
+  | None -> raise (TypeError (Printf.sprintf "undefined variable: %s" name, loc))
+
+(** Look up a variable that is about to be modified *)
+let find_mutable env name loc =
+  let b = find_var env name loc in
+  if not b.is_mutable then
+    raise (TypeError (
+      Printf.sprintf "cannot modify '%s': it is immutable (declare it with 'let mut')"
+        name, loc));
+  b
+
+(** Whether control never reaches the end of these statements: something that is
+    always evaluated returns.  A loop may run zero times, so a [return] inside
+    one does not count. *)
+let rec always_returns stmts = List.exists stmt_returns stmts
+
+and stmt_returns stmt =
+  match stmt.stmt_desc with
+  | SReturn _ -> true
+  | SIf (cond, then_stmts, else_stmts) ->
+    expr_returns cond
+    || (always_returns then_stmts && always_returns else_stmts)
+  | SLet (_, _, e) | SLetMut (_, _, e) | SAssign (_, e) | SExpr e
+  | SIncr (_, e) | SDecr (_, e) | SXorAssign (_, e) | SAssertInvariant (e, _) ->
+    expr_returns e
+  | STrace (_, args) -> List.exists expr_returns args
+  | SForRange _ | SSwap _ | SCheckpoint _ -> false
+
+and expr_returns expr =
+  match expr.expr_desc with
+  | ELiteral _ | EVar _ -> false
+  | EUnop (_, e) | EField (e, _) | EEchoVisible e | EEchoWitness e -> expr_returns e
+  | EBinop (_, e1, e2) | EIndex (e1, e2) | EEcho (e1, e2) ->
+    expr_returns e1 || expr_returns e2
+  | ECall (_, args) -> List.exists expr_returns args
+  | EStruct (_, fields) -> List.exists (fun (_, e) -> expr_returns e) fields
+  | EIf (cond, then_e, else_e) ->
+    expr_returns cond || (expr_returns then_e && expr_returns else_e)
+  | EBlock (stmts, value) ->
+    always_returns stmts || Option.fold ~none:false ~some:expr_returns value
+
+(** Check two alternatives from the same entry state and join the results.  A
+    path that returned contributes nothing to what follows. *)
+let check_alternatives (check1, returns1) (check2, returns2) =
+  let entry = !echoes in
+  let r1 = check1 () in
+  let after1 = !echoes in
+  echoes := entry;
+  let r2 = check2 () in
+  if returns2 then echoes := after1
+  else if not returns1 then echoes := join_echoes after1 !echoes;
+  (r1, r2)
 
 (** Infer the type of an expression *)
 let rec infer_expr env expr =
@@ -177,10 +269,9 @@ let rec infer_expr env expr =
   | ELiteral LUnit -> TPrim TUnit
 
   | EVar name ->
-    (match Env.find_opt name env.vars with
-     | Some t -> affine_use name t expr.expr_loc; t
-     | None ->
-       raise (TypeError (Printf.sprintf "undefined variable: %s" name, expr.expr_loc)))
+    let b = find_var env name expr.expr_loc in
+    affine_use name b expr.expr_loc;
+    b.typ
 
   | EBinop (op, e1, e2) ->
     let t1 = infer_expr env e1 in
@@ -254,7 +345,7 @@ let rec infer_expr env expr =
   | ECall (name, args) ->
     (match Env.find_opt name env.functions with
      | Some (param_types, ret_type) ->
-       let arg_types = List.map (infer_expr env) args in
+       let arg_types = infer_operands env args in
        if List.length arg_types <> List.length param_types then
          raise (TypeError (
            Printf.sprintf "function %s expects %d arguments, got %d"
@@ -277,8 +368,9 @@ let rec infer_expr env expr =
       raise (TypeError (
         Printf.sprintf "if condition must be bool, got %s" (format_type cond_t),
         expr.expr_loc));
-    let then_t = infer_expr env then_e in
-    let else_t = infer_expr env else_e in
+    let (then_t, else_t) = check_alternatives
+      ((fun () -> infer_expr env then_e), expr_returns then_e)
+      ((fun () -> infer_expr env else_e), expr_returns else_e) in
     if not (types_equal then_t else_t) then
       raise (TypeError (
         Printf.sprintf "if branches must have same type: %s vs %s"
@@ -338,16 +430,25 @@ let rec infer_expr env expr =
              Printf.sprintf "missing field %s in struct %s" expected_name name,
              expr.expr_loc))
        ) expected_fields;
+       if List.length (List.sort_uniq compare provided_names) <> List.length provided_names then
+         raise (TypeError (
+           Printf.sprintf "a field of struct %s is given more than once" name,
+           expr.expr_loc));
        (* Check types of provided fields *)
-       List.iter (fun (field_name, field_expr) ->
-         let expected_t = List.assoc field_name expected_fields in
-         let actual_t = infer_expr env field_expr in
+       List.iter2 (fun field_name actual_t ->
+         let expected_t = match List.assoc_opt field_name expected_fields with
+           | Some t -> t
+           | None ->
+             raise (TypeError (
+               Printf.sprintf "struct %s has no field %s" name field_name,
+               expr.expr_loc))
+         in
          if not (types_equal expected_t actual_t) then
            raise (TypeError (
              Printf.sprintf "field %s: expected %s, got %s"
                field_name (format_type expected_t) (format_type actual_t),
              expr.expr_loc))
-       ) field_inits;
+       ) provided_names (infer_operands env (List.map snd field_inits));
        TStruct name
      | None ->
        raise (TypeError (
@@ -357,9 +458,9 @@ let rec infer_expr env expr =
   | EEcho (src, base) ->
     (* echo(source, base) : echo[A, B] where A = type of source, B = type of base.
        The residue retains the source witness alongside the surviving base value. *)
-    let a = infer_expr env src in
-    let b = infer_expr env base in
-    TEcho (a, b)
+    (match infer_operands env [src; base] with
+     | [a; b] -> TEcho (a, b)
+     | _ -> assert false)
 
   | EEchoVisible e ->
     (* The visible projection recovers the surviving base value (lossy direction). *)
@@ -379,66 +480,66 @@ let rec infer_expr env expr =
          Printf.sprintf "echo_witness requires an echo type, got %s" (format_type t),
          expr.expr_loc)))
 
+(** Infer operands from left to right.  An echo that was already evaluated is
+    live until the last operand is, so a [return] in a later one would drop it. *)
+and infer_operands env exprs =
+  let held = ref [] in
+  let types = List.map (fun e ->
+    let t = infer_expr env e in
+    if is_affine_echo t then begin
+      incr next_id;
+      held := !next_id :: !held;
+      echoes := { !echoes with
+        live = Ids.add !next_id ("(unnamed)", e.expr_loc) !echoes.live }
+    end;
+    t) exprs in
+  echoes := { !echoes with
+    live = List.fold_left (fun live id -> Ids.remove id live) !echoes.live !held };
+  types
+
 (** Check statements and return updated environment *)
 and check_stmts env stmts =
   List.fold_left check_stmt env stmts
 
+and check_let env name type_ann init_expr ~is_mutable loc =
+  let init_t = infer_expr env init_expr in
+  let declared_t = Option.value type_ann ~default:init_t in
+  if not (types_equal declared_t init_t) then
+    raise (TypeError (
+      Printf.sprintf "%s binding: expected %s, got %s"
+        (if is_mutable then "let mut" else "let")
+        (format_type declared_t) (format_type init_t),
+      loc));
+  bind env name declared_t ~is_mutable loc
+
 and check_stmt env stmt =
   match stmt.stmt_desc with
   | SLet (name, type_ann, init_expr) ->
-    let init_t = infer_expr env init_expr in
-    let declared_t = match type_ann with
-      | Some t -> t
-      | None -> init_t
-    in
-    if not (types_equal declared_t init_t) then
-      raise (TypeError (
-        Printf.sprintf "let binding: expected %s, got %s"
-          (format_type declared_t) (format_type init_t),
-        stmt.stmt_loc));
-    live_bind name declared_t stmt.stmt_loc;
-    { env with vars = Env.add name declared_t env.vars }
+    check_let env name type_ann init_expr ~is_mutable:false stmt.stmt_loc
 
   | SLetMut (name, type_ann, init_expr) ->
-    let init_t = infer_expr env init_expr in
-    let declared_t = match type_ann with
-      | Some t -> t
-      | None -> init_t
-    in
-    if not (types_equal declared_t init_t) then
-      raise (TypeError (
-        Printf.sprintf "let mut binding: expected %s, got %s"
-          (format_type declared_t) (format_type init_t),
-        stmt.stmt_loc));
-    live_bind name declared_t stmt.stmt_loc;
-    { env with vars = Env.add name declared_t env.vars }
+    check_let env name type_ann init_expr ~is_mutable:true stmt.stmt_loc
 
   | SAssign (name, expr) ->
     let expr_t = infer_expr env expr in
-    (match Env.find_opt name env.vars with
-     | Some var_t ->
-       if not (types_equal var_t expr_t) then
-         raise (TypeError (
-           Printf.sprintf "assignment: expected %s, got %s"
-             (format_type var_t) (format_type expr_t),
-           stmt.stmt_loc));
-       (* Overwrite discipline: reassigning a still-live non-copyable echo would
-          silently discard its residue.  It must be consumed first. *)
-       if is_affine_echo var_t && Hashtbl.mem !live_echoes name then
-         raise (TypeError (
-           Printf.sprintf
-             "reassigning '%s' would discard a non-copyable echo whose residue \
-              was never consumed; project it (echo_visible/echo_witness) before \
-              overwriting" name,
-           stmt.stmt_loc));
-       (* The assignment installs a fresh residue, consumable once more. *)
-       if is_affine_echo var_t then begin
-         Hashtbl.remove !affine_used name;
-         live_bind name var_t stmt.stmt_loc
-       end;
-       env
-     | None ->
-       raise (TypeError (Printf.sprintf "undefined variable: %s" name, stmt.stmt_loc)))
+    let b = find_mutable env name stmt.stmt_loc in
+    if not (types_equal b.typ expr_t) then
+      raise (TypeError (
+        Printf.sprintf "assignment: expected %s, got %s"
+          (format_type b.typ) (format_type expr_t),
+        stmt.stmt_loc));
+    (* Overwrite discipline: reassigning a still-live non-copyable echo would
+       silently discard its residue.  It must be consumed first. *)
+    if Ids.mem b.id !echoes.live then
+      raise (TypeError (
+        Printf.sprintf
+          "reassigning '%s' would discard a non-copyable echo whose residue \
+           was never consumed; project it (echo_visible/echo_witness) before \
+           overwriting" name,
+        stmt.stmt_loc));
+    (* The assignment installs a fresh residue, consumable once more. *)
+    live_bind name b stmt.stmt_loc;
+    env
 
   | SIf (cond, then_stmts, else_stmts) ->
     let cond_t = infer_expr env cond in
@@ -446,100 +547,109 @@ and check_stmt env stmt =
       raise (TypeError (
         Printf.sprintf "if condition must be bool, got %s" (format_type cond_t),
         stmt.stmt_loc));
-    (* The branches are alternatives: each may consume the same echo, so check
-       them from a common entry state and take the union of what was used /
-       what stays live. *)
-    let entry = affine_snapshot () in
-    let entry_l = live_snapshot () in
-    ignore (check_stmts env then_stmts);
-    let after_then = affine_snapshot () in
-    let after_then_l = live_snapshot () in
-    affine_restore entry;
-    live_restore entry_l;
-    ignore (check_stmts env else_stmts);
-    affine_merge after_then;
-    live_merge after_then_l;
+    ignore (check_alternatives
+      ((fun () -> check_stmts env then_stmts), always_returns then_stmts)
+      ((fun () -> check_stmts env else_stmts), always_returns else_stmts));
     env
 
-  | SForRange (_, _, _, body_stmts) ->
-    (* A non-copyable echo bound before the loop and used in the body would be
-       consumed on every iteration, which is unsound. Loop-body-local echo
-       bindings stay scoped to the loop (don't leak to the drop check). *)
-    let before = affine_snapshot () in
-    let live_before = live_snapshot () in
-    ignore (check_stmts env body_stmts);
-    live_restore live_before;
-    Hashtbl.iter (fun name loc ->
-      if not (Hashtbl.mem before name) then
-        match Env.find_opt name env.vars with
-        | Some t when is_affine_echo t ->
+  | SForRange (var, _, _, body_stmts) ->
+    (* The body runs any number of times, so each iteration must leave every
+       echo bound outside the loop in the state it found it. *)
+    let before = !echoes in
+    let body_env = bind env var (TPrim TI64) ~is_mutable:false stmt.stmt_loc in
+    ignore (check_stmts body_env body_stmts);
+    Env.iter (fun name b ->
+      match Ids.find_opt b.id !echoes.used with
+      | Some loc when not (Ids.mem b.id before.used) ->
+        raise (TypeError (
+          Printf.sprintf
+            "non-copyable echo '%s' is used inside a loop body; it would be \
+             consumed on every iteration" name,
+          loc))
+      | _ ->
+        if Ids.mem b.id !echoes.live && not (Ids.mem b.id before.live) then
           raise (TypeError (
             Printf.sprintf
-              "non-copyable echo '%s' is used inside a loop body; it would be \
-               consumed on every iteration" name,
-            loc))
-        | _ -> ()
-    ) !affine_used;
+              "non-copyable echo '%s' is assigned inside a loop body without \
+               being consumed there; the next iteration would discard it" name,
+            stmt.stmt_loc))
+    ) env.vars;
     env
 
   | SExpr e ->
-    ignore (infer_expr env e);
+    let t = infer_expr env e in
+    if is_affine_echo t then
+      raise (TypeError (
+        Printf.sprintf
+          "this statement discards a non-copyable echo (%s) whose residue was \
+           never consumed; project it with echo_visible/echo_witness"
+          (format_type t),
+        stmt.stmt_loc));
     env
 
-  | SReturn (Some e) ->
-    ignore (infer_expr env e);
+  | SReturn e ->
+    let t = match e with
+      | Some e -> infer_expr env e
+      | None -> TPrim TUnit
+    in
+    if not (types_equal t env.return_type) then
+      raise (TypeError (
+        Printf.sprintf "return: expected %s, got %s"
+          (format_type env.return_type) (format_type t),
+        stmt.stmt_loc));
+    check_nothing_dropped ();
     env
-
-  | SReturn None -> env
 
   | SSwap (a, b) ->
-    (match Env.find_opt a env.vars, Env.find_opt b env.vars with
-     | Some t1, Some t2 ->
-       if not (types_equal t1 t2) then
-         raise (TypeError (
-           Printf.sprintf "swap requires same types, got %s and %s"
-             (format_type t1) (format_type t2),
-           stmt.stmt_loc));
-       env
-     | None, _ ->
-       raise (TypeError (Printf.sprintf "undefined variable: %s" a, stmt.stmt_loc))
-     | _, None ->
-       raise (TypeError (Printf.sprintf "undefined variable: %s" b, stmt.stmt_loc)))
+    let ba = find_mutable env a stmt.stmt_loc in
+    let bb = find_mutable env b stmt.stmt_loc in
+    if not (types_equal ba.typ bb.typ) then
+      raise (TypeError (
+        Printf.sprintf "swap requires same types, got %s and %s"
+          (format_type ba.typ) (format_type bb.typ),
+        stmt.stmt_loc));
+    (* The residues change places, so their states do too: otherwise a used
+       echo could be read again through the other name. *)
+    let exchange m =
+      let put id v m = match v with Some v -> Ids.add id v m | None -> Ids.remove id m in
+      let va = Ids.find_opt ba.id m and vb = Ids.find_opt bb.id m in
+      put ba.id vb (put bb.id va m)
+    in
+    let rename id name m =
+      Ids.update id (Option.map (fun (_, loc) -> (name, loc))) m in
+    echoes := {
+      live = rename ba.id a (rename bb.id b (exchange !echoes.live));
+      used = exchange !echoes.used };
+    env
 
   | SIncr (name, delta) | SDecr (name, delta) ->
     let delta_t = infer_expr env delta in
-    (match Env.find_opt name env.vars with
-     | Some var_t ->
-       if not (types_equal var_t (TPrim TI64)) then
-         raise (TypeError (
-           Printf.sprintf "incr/decr requires i64 variable, got %s" (format_type var_t),
-           stmt.stmt_loc));
-       if not (types_equal delta_t (TPrim TI64)) then
-         raise (TypeError (
-           Printf.sprintf "incr/decr delta must be i64, got %s" (format_type delta_t),
-           stmt.stmt_loc));
-       env
-     | None ->
-       raise (TypeError (Printf.sprintf "undefined variable: %s" name, stmt.stmt_loc)))
+    let b = find_mutable env name stmt.stmt_loc in
+    if not (types_equal b.typ (TPrim TI64)) then
+      raise (TypeError (
+        Printf.sprintf "incr/decr requires i64 variable, got %s" (format_type b.typ),
+        stmt.stmt_loc));
+    if not (types_equal delta_t (TPrim TI64)) then
+      raise (TypeError (
+        Printf.sprintf "incr/decr delta must be i64, got %s" (format_type delta_t),
+        stmt.stmt_loc));
+    env
 
   | SXorAssign (name, expr) ->
     let expr_t = infer_expr env expr in
-    (match Env.find_opt name env.vars with
-     | Some var_t ->
-       if not (types_equal var_t (TPrim TI64)) then
-         raise (TypeError (
-           Printf.sprintf "xor_assign requires i64 variable, got %s" (format_type var_t),
-           stmt.stmt_loc));
-       if not (types_equal expr_t (TPrim TI64)) then
-         raise (TypeError (
-           Printf.sprintf "xor_assign value must be i64, got %s" (format_type expr_t),
-           stmt.stmt_loc));
-       env
-     | None ->
-       raise (TypeError (Printf.sprintf "undefined variable: %s" name, stmt.stmt_loc)))
+    let b = find_mutable env name stmt.stmt_loc in
+    if not (types_equal b.typ (TPrim TI64)) then
+      raise (TypeError (
+        Printf.sprintf "xor_assign requires i64 variable, got %s" (format_type b.typ),
+        stmt.stmt_loc));
+    if not (types_equal expr_t (TPrim TI64)) then
+      raise (TypeError (
+        Printf.sprintf "xor_assign value must be i64, got %s" (format_type expr_t),
+        stmt.stmt_loc));
+    env
 
   | STrace (_, args) ->
-    List.iter (fun arg -> ignore (infer_expr env arg)) args;
+    ignore (infer_operands env args);
     env
 
   | SCheckpoint _ -> env
@@ -552,9 +662,23 @@ and check_stmt env stmt =
         stmt.stmt_loc));
     env
 
+(** A constant is built from literals, operators and earlier constants.  Calls
+    and blocks are excluded: the recursion check does not look inside
+    constants. *)
+let rec check_const_expr expr =
+  match expr.expr_desc with
+  | ELiteral _ | EVar _ -> ()
+  | EUnop (_, e) -> check_const_expr e
+  | EBinop (_, e1, e2) -> check_const_expr e1; check_const_expr e2
+  | _ ->
+    raise (TypeError (
+      "a constant may only use literals, operators and earlier constants",
+      expr.expr_loc))
+
 (** Type check a complete program *)
 let typecheck_program program =
   let diags = create_diagnostics () in
+  echoes := no_echoes;
 
   try
     (* First pass: collect struct definitions *)
@@ -569,31 +693,46 @@ let typecheck_program program =
     let env = List.fold_left (fun env decl ->
       match decl.decl_desc with
       | DFunction { name; params; return_type; _ } ->
+        if name = "main" && params <> [] then
+          raise (TypeError ("main cannot take parameters", decl.decl_loc));
         let param_types = List.map snd params in
         { env with functions = Env.add name (param_types, return_type) env.functions }
       | _ -> env
     ) env program.declarations in
 
-    (* Third pass: check function bodies *)
+    (* Third pass: constants, in order, so each sees only earlier ones *)
+    let env = List.fold_left (fun env decl ->
+      match decl.decl_desc with
+      | DConst { name; typ; value } ->
+        check_const_expr value;
+        let value_t = infer_expr env value in
+        if not (types_equal typ value_t) then
+          raise (TypeError (
+            Printf.sprintf "const %s: expected %s, got %s"
+              name (format_type typ) (format_type value_t),
+            decl.decl_loc));
+        bind env name typ ~is_mutable:false decl.decl_loc
+      | _ -> env
+    ) env program.declarations in
+
+    (* Fourth pass: check function bodies *)
     List.iter (fun decl ->
       match decl.decl_desc with
-      | DFunction { name = _; params; body; _ } ->
-        affine_reset ();
-        live_reset ();
+      | DFunction { name; params; body; return_type } ->
+        echoes := no_echoes;
         let fn_env = List.fold_left (fun env (param_name, param_type) ->
-          { env with vars = Env.add param_name param_type env.vars }
-        ) env params in
+          bind env param_name param_type ~is_mutable:true decl.decl_loc
+        ) { env with return_type } params in
         ignore (check_stmts fn_env body);
-        (* Drop discipline: any non-copyable echo still live at function exit
-           is dropped with its residue never consumed. *)
-        Hashtbl.iter (fun name loc ->
-          raise (TypeError (
-            Printf.sprintf
-              "non-copyable echo '%s' goes out of scope with its residue never \
-               consumed; project it (echo_visible/echo_witness) before it is \
-               dropped" name,
-            loc))
-        ) !live_echoes
+        if not (always_returns body) then begin
+          if not (types_equal return_type (TPrim TUnit)) then
+            raise (TypeError (
+              Printf.sprintf
+                "function %s must return %s, but can reach its end without returning"
+                name (format_type return_type),
+              decl.decl_loc));
+          check_nothing_dropped ()
+        end
       | _ -> ()
     ) program.declarations;
 
