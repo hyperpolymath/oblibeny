@@ -8,59 +8,36 @@
 
 open Errors
 
-(** Parse error exception *)
-exception ParseError of string * Location.t
+(** Where the lexer is, in the form menhir passes to semantic actions *)
+let lexing_position file (lexbuf : Lexer.lexbuf) : Lexing.position =
+  { pos_fname = file;
+    pos_lnum = lexbuf.line;
+    pos_bol = lexbuf.pos - (lexbuf.col - 1);
+    pos_cnum = lexbuf.pos }
 
-(** Convert lexer tokens to Menhir tokens *)
-let rec tokens_of_lexbuf lexbuf =
-  match Lexer.next_token lexbuf with
-  | Parser.EOF -> []
-  | tok -> tok :: tokens_of_lexbuf lexbuf
-
-(** Token supplier for Menhir incremental API *)
-let token_supplier tokens =
-  let tokens = ref tokens in
-  fun () ->
-    match !tokens with
-    | [] -> (Parser.EOF, Lexing.dummy_pos, Lexing.dummy_pos)
-    | tok :: rest ->
-      tokens := rest;
-      (tok, Lexing.dummy_pos, Lexing.dummy_pos)
+(** Parse a string into a program AST, or say what is wrong and where *)
+let parse_located ?(file = "<input>") source =
+  let lexer_state = Lexer.create_lexbuf source in
+  (* Menhir reads the position of each token from this buffer. *)
+  let positions = Lexing.from_string "" in
+  let next_token (positions : Lexing.lexbuf) =
+    Lexer.skip_ws_and_comments lexer_state;
+    positions.lex_start_p <- lexing_position file lexer_state;
+    let token = Lexer.next_token lexer_state in
+    positions.lex_curr_p <- lexing_position file lexer_state;
+    token
+  in
+  try Ok (Parser.program next_token positions) with
+  | Lexer.LexError (msg, loc) ->
+    Error ("Lexical error: " ^ msg, { loc with loc_file = file })
+  | Parser.Error ->
+    Error ("Parse error: syntax error",
+           Location.of_lexing (positions.lex_start_p, positions.lex_curr_p))
 
 (** Parse a string into a program AST *)
-let parse_string source =
-  try
-    (* Lex the source *)
-    let lexbuf = Lexer.create_lexbuf source in
-    let tokens = ref [] in
-    let rec collect () =
-      match Lexer.next_token lexbuf with
-      | Parser.EOF -> List.rev !tokens
-      | tok -> tokens := tok :: !tokens; collect ()
-    in
-    let token_list = collect () in
-
-    (* Create a stateful token supplier for Menhir *)
-    let remaining = ref token_list in
-    let lexer _lexbuf =
-      match !remaining with
-      | [] -> Parser.EOF
-      | tok :: rest ->
-        remaining := rest;
-        tok
-    in
-
-    (* Parse using Menhir *)
-    let dummy_lexbuf = Lexing.from_string source in
-    Ok (Parser.program lexer dummy_lexbuf)
-
-  with
-  | Lexer.LexError (msg, loc) ->
-    Error (format_error "Lexical error" msg loc)
-  | Parser.Error ->
-    Error "Parse error: syntax error"
-  | e ->
-    Error (Printf.sprintf "Unexpected error: %s" (Printexc.to_string e))
+let parse_string ?file source =
+  Result.map_error (fun (msg, loc) -> format_error "error" msg loc)
+    (parse_located ?file source)
 
 (** Parse a file into a program AST *)
 let parse_file filename =
@@ -68,7 +45,7 @@ let parse_file filename =
     let ic = open_in filename in
     let source = really_input_string ic (in_channel_length ic) in
     close_in ic;
-    parse_string source
+    parse_string ~file:filename source
   with
   | Sys_error msg ->
     Error (Printf.sprintf "File error: %s" msg)
