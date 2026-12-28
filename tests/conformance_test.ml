@@ -810,7 +810,7 @@ let test_lsp_range_is_utf16 () =
     (start_and_end "fn main() -> () { /*e*/ let x = ; }");
   check "two bytes, one unit" ((0, 32), (0, 33))
     (start_and_end "fn main() -> () { /*é*/ let x = ; }");
-  check "four bytes, two units" ((1, 16), (1, 17))
+  check "four bytes, two units" ((1, 17), (1, 18))
     (start_and_end "/* é */ fn main() -> () {\n  /*😀*/ let x = ; }");
   check "type error" ((0, 32), (0, 40))
     (start_and_end "fn main() -> () { /*é*/ let x = 1 + true; }")
