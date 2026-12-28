@@ -735,6 +735,19 @@ let test_parse_precedence () =
     ("struct P { a: i64 } " ^ main "let p = P { a: 4 }; return -p.a + 1;")
 
 (* ============================================================================
+   TEST: Reversible updates have the inverse the contracts promise (R2, R3)
+   ============================================================================ *)
+
+let test_update_amount_excludes_target () =
+  let with_x stmt =
+    main (Printf.sprintf "let mut x = 5; let y = 3; %s return x;" stmt) in
+  List.iter (fun stmt -> rejects stmt (with_x stmt)) [
+    "incr(x, x);"; "decr(x, x);"; "x ^= x;"; "incr(x, 2 * (y + x));";
+    "incr(x, if x == 5 { 1 } else { 2 });"; "incr(x, { x = 1; 2 });" ];
+  returns "incr then decr" 5L (with_x "incr(x, y * 2); decr(x, y * 2);");
+  returns "xor twice" 5L (with_x "x ^= y + 1; x ^= y + 1;")
+
+(* ============================================================================
    TEST SUITE
    ============================================================================ *)
 
@@ -785,6 +798,9 @@ let () =
       Alcotest.test_case "else if" `Quick test_parse_else_if;
       Alcotest.test_case "consecutive statements" `Quick test_parse_consecutive_statements;
       Alcotest.test_case "operator precedence" `Quick test_parse_precedence;
+    ];
+    "reversibility", [
+      Alcotest.test_case "an update amount cannot read its target" `Quick test_update_amount_excludes_target;
     ];
     "echo-types", [
       Alcotest.test_case "echo program typechecks" `Quick test_echo_typechecks;

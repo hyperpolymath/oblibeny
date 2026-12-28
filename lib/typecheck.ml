@@ -237,6 +237,47 @@ and expr_returns expr =
   | EIf (_, then_e, else_e) -> expr_returns then_e && expr_returns else_e
   | _ -> false
 
+(** Whether an expression reads or writes [name], in any scope *)
+let rec mentions name expr =
+  match expr.expr_desc with
+  | ELiteral _ -> false
+  | EVar x -> x = name
+  | EUnop (_, e) | EField (e, _) | EEchoVisible e | EEchoWitness e -> mentions name e
+  | EBinop (_, e1, e2) | EIndex (e1, e2) | EEcho (e1, e2) ->
+    mentions name e1 || mentions name e2
+  | EIf (c, t, e) -> mentions name c || mentions name t || mentions name e
+  | ECall (_, args) -> List.exists (mentions name) args
+  | EStruct (_, fields) -> List.exists (fun (_, e) -> mentions name e) fields
+  | EBlock (stmts, value) ->
+    List.exists (stmt_mentions name) stmts
+    || Option.fold ~none:false ~some:(mentions name) value
+
+and stmt_mentions name stmt =
+  match stmt.stmt_desc with
+  | SLet (_, _, e) | SLetMut (_, _, e) | SExpr e | SAssertInvariant (e, _) ->
+    mentions name e
+  | SAssign (x, e) | SIncr (x, e) | SDecr (x, e) | SXorAssign (x, e) ->
+    x = name || mentions name e
+  | SSwap (a, b) -> a = name || b = name
+  | SIf (c, t, e) ->
+    mentions name c || List.exists (stmt_mentions name) t
+    || List.exists (stmt_mentions name) e
+  | SForRange (_, _, _, body) -> List.exists (stmt_mentions name) body
+  | SReturn e -> Option.fold ~none:false ~some:(mentions name) e
+  | STrace (_, args) -> List.exists (mentions name) args
+  | SCheckpoint _ -> false
+
+(** The inverse of a reversible update evaluates the amount again, so it only
+    undoes the update if the amount does not depend on the updated variable:
+    [incr(x, x); decr(x, x)] would leave 0, not [x]. *)
+let check_reversible_amount name amount loc =
+  if mentions name amount then
+    raise (TypeError (
+      Printf.sprintf
+        "the amount of a reversible update of '%s' cannot mention '%s'; \
+         the update could not be reversed" name name,
+      loc))
+
 (** Check two alternatives from the same entry state and join the results.  A
     path that returned contributes nothing to what follows. *)
 let check_alternatives (check1, returns1) (check2, returns2) =
@@ -595,6 +636,7 @@ and check_stmt env stmt =
     env
 
   | SIncr (name, delta) | SDecr (name, delta) ->
+    check_reversible_amount name delta stmt.stmt_loc;
     let delta_t = infer_expr env delta in
     let b = find_mutable env name stmt.stmt_loc in
     if not (types_equal b.typ (TPrim TI64)) then
@@ -608,6 +650,7 @@ and check_stmt env stmt =
     env
 
   | SXorAssign (name, expr) ->
+    check_reversible_amount name expr stmt.stmt_loc;
     let expr_t = infer_expr env expr in
     let b = find_mutable env name stmt.stmt_loc in
     if not (types_equal b.typ (TPrim TI64)) then
