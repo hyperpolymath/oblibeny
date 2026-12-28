@@ -7,7 +7,7 @@
     Token types are defined in parser.mly and exposed via Parser module.
 *)
 
-(** Lexer state *)
+(** Lexer state.  Lines and columns start at 1. *)
 type lexbuf = {
   source: string;
   mutable pos: int;
@@ -19,7 +19,7 @@ let create_lexbuf source = {
   source;
   pos = 0;
   line = 1;
-  col = 0;
+  col = 1;
 }
 
 (** Get current location *)
@@ -92,7 +92,7 @@ let advance lexbuf =
   | Some '\n' ->
     lexbuf.pos <- lexbuf.pos + 1;
     lexbuf.line <- lexbuf.line + 1;
-    lexbuf.col <- 0
+    lexbuf.col <- 1
   | Some _ ->
     lexbuf.pos <- lexbuf.pos + 1;
     lexbuf.col <- lexbuf.col + 1

@@ -25,3 +25,11 @@ let make ~file ~start_line ~start_col ~end_line ~end_col =
 
 let to_string loc =
   Printf.sprintf "%s:%d:%d" loc.loc_file loc.loc_start.pos_line loc.loc_start.pos_col
+
+(** From menhir's [$loc]; see [Parse.lexing_position] *)
+let of_lexing ((start : Lexing.position), (stop : Lexing.position)) =
+  let position (p : Lexing.position) =
+    { pos_line = p.pos_lnum;
+      pos_col = p.pos_cnum - p.pos_bol + 1;
+      pos_offset = p.pos_cnum } in
+  { loc_start = position start; loc_end = position stop; loc_file = start.pos_fname }

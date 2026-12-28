@@ -32,23 +32,13 @@ let error_to_diagnostic (err : Errors.diagnostic) : lsp_diagnostic =
 
 (** Get diagnostics for a file by parsing and type-checking *)
 let get_diagnostics (_uri : string) (text : string) : lsp_diagnostic list =
-  (* Write text to temporary file for parsing *)
-  let tmp_file = Filename.temp_file "oblibeny_lsp" ".obl" in
-  let oc = open_out tmp_file in
-  output_string oc text;
-  close_out oc;
-
   let diagnostics = ref [] in
 
   (* Try parsing *)
-  (match Parse.parse_file tmp_file with
-   | Error msg ->
-     (* Parse error - create diagnostic at start of file *)
+  (match Parse.parse_located text with
+   | Error (msg, loc) ->
      diagnostics := {
-       range = {
-         start_pos = { line = 0; character = 0 };
-         end_pos = { line = 0; character = 1 };
-       };
+       range = location_to_range loc;
        severity = LspError;
        message = msg;
        source = Some "oblibeny-parser";
@@ -83,9 +73,6 @@ let get_diagnostics (_uri : string) (text : string) : lsp_diagnostic list =
      ) violations in
      diagnostics := violation_diags @ !diagnostics
   );
-
-  (* Clean up temp file *)
-  (try Sys.remove tmp_file with _ -> ());
 
   List.rev !diagnostics
 
