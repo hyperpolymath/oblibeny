@@ -5,6 +5,34 @@
 open Ast
 
 let dummy_loc = Location.dummy
+
+(* A braced block: its statements and optional final value *)
+type block = stmt list * expr option
+
+let block_expr (stmts, value) = mk_expr dummy_loc (EBlock (stmts, value))
+
+(* One [if] with its branches.  A missing [else] is an empty block. *)
+type if_node = { cond : expr; then_b : block; else_b : block }
+
+let if_expr i =
+  mk_expr dummy_loc (EIf (i.cond, block_expr i.then_b, block_expr i.else_b))
+
+let if_has_value i = Option.is_some (snd i.then_b) || Option.is_some (snd i.else_b)
+
+let if_stmt i =
+  mk_stmt dummy_loc
+    (if if_has_value i then SExpr (if_expr i)
+     else SIf (i.cond, fst i.then_b, fst i.else_b))
+
+(* An [if] or block that ends the enclosing block is that block's value, when
+   it has one; anywhere else it is a statement. *)
+let cons_if i = function
+  | ([], None) when if_has_value i -> ([], Some (if_expr i))
+  | (stmts, value) -> (if_stmt i :: stmts, value)
+
+let cons_block b = function
+  | ([], None) when Option.is_some (snd b) -> ([], Some (block_expr b))
+  | (stmts, value) -> (mk_stmt dummy_loc (SExpr (block_expr b)) :: stmts, value)
 %}
 
 /* Tokens */
@@ -56,6 +84,7 @@ let dummy_loc = Location.dummy
 %left STAR SLASH PERCENT
 %nonassoc NOT BIT_NOT
 %nonassoc UMINUS
+%nonassoc DOT LBRACK
 
 /* Start symbol */
 %start <Ast.program> program
@@ -144,10 +173,48 @@ block:
   ;
 
 stmt:
+  | s = plain_stmt { s }
+  | i = if_node { if_stmt i }
+  | i = if_node SEMICOLON { if_stmt i }
+  | b = value_block { mk_stmt dummy_loc (SExpr (block_expr b)) }
+  | b = value_block SEMICOLON { mk_stmt dummy_loc (SExpr (block_expr b)) }
+  ;
+
+/* Statements that cannot be mistaken for the final value of a block */
+plain_stmt:
   | s = simple_stmt SEMICOLON { s }
-  | s = control_stmt { s }
+  | s = for_stmt { s }
   | s = reversible_stmt SEMICOLON { s }
   | s = trace_stmt SEMICOLON { s }
+  ;
+
+/* A block that may end in a value.  Written right-recursively, so an expression
+   is read before deciding whether it is a statement or the final value. */
+value_block:
+  | LBRACE b = value_block_rest { b }
+  ;
+
+value_block_rest:
+  | RBRACE { ([], None) }
+  | e = stmt_expr RBRACE { ([], Some e) }
+  | s = plain_stmt rest = value_block_rest
+    { let (stmts, value) = rest in (s :: stmts, value) }
+  | i = if_node rest = value_block_rest { cons_if i rest }
+  | i = if_node SEMICOLON rest = value_block_rest
+    { let (stmts, value) = rest in (if_stmt i :: stmts, value) }
+  | b = value_block rest = value_block_rest { cons_block b rest }
+  | b = value_block SEMICOLON rest = value_block_rest
+    { let (stmts, value) = rest in
+      (mk_stmt dummy_loc (SExpr (block_expr b)) :: stmts, value) }
+  ;
+
+if_node:
+  | KW_IF cond = cond_expr then_b = value_block
+    { { cond; then_b; else_b = ([], None) } }
+  | KW_IF cond = cond_expr then_b = value_block KW_ELSE else_b = value_block
+    { { cond; then_b; else_b } }
+  | KW_IF cond = cond_expr then_b = value_block KW_ELSE i = if_node
+    { { cond; then_b; else_b = cons_if i ([], None) } }
   ;
 
 simple_stmt:
@@ -159,7 +226,7 @@ simple_stmt:
     { mk_stmt dummy_loc (SAssign (name, e)) }
   | KW_RETURN e = option(expr)
     { mk_stmt dummy_loc (SReturn e) }
-  | e = expr
+  | e = stmt_expr
     { mk_stmt dummy_loc (SExpr e) }
   ;
 
@@ -167,11 +234,7 @@ type_annotation:
   | COLON t = typ { t }
   ;
 
-control_stmt:
-  | KW_IF cond = expr then_block = block KW_ELSE else_block = block
-    { mk_stmt dummy_loc (SIf (cond, then_block, else_block)) }
-  | KW_IF cond = expr then_block = block
-    { mk_stmt dummy_loc (SIf (cond, then_block, [])) }
+for_stmt:
   | KW_FOR var = IDENT KW_IN start = INT DOT_DOT end_ = INT body = block
     { mk_stmt dummy_loc (SForRange (var, start, end_, body)) }
   ;
@@ -198,15 +261,43 @@ trace_stmt:
 
 /* ========== EXPRESSIONS ========== */
 
+/* The three kinds of expression differ only in what they may contain without
+   parentheses:
+
+     expr       anything
+     stmt_expr  no [if] or block, which start a statement of their own
+     cond_expr  also no struct literal, so in [if c { ... }] the brace opens
+                the branch */
 expr:
-  | e = primary_expr { e }
-  | e = binary_expr { e }
-  | e = unary_expr { e }
-  | e = if_expr { e }
-  | e = block_expr { e }
+  | e = gen_expr(any_atom) { e }
   ;
 
-primary_expr:
+stmt_expr:
+  | e = gen_expr(struct_atom) { e }
+  ;
+
+cond_expr:
+  | e = gen_expr(paren_atom) { e }
+  ;
+
+paren_atom:
+  | LPAREN e = expr RPAREN { e }
+  ;
+
+struct_atom:
+  | e = paren_atom { e }
+  | name = IDENT LBRACE fields = separated_list(COMMA, struct_field) RBRACE
+    { mk_expr dummy_loc (EStruct (name, fields)) }
+  ;
+
+any_atom:
+  | e = struct_atom { e }
+  | i = if_node { if_expr i }
+  | b = value_block { block_expr b }
+  ;
+
+gen_expr(atom):
+  | e = atom { e }
   | n = INT { mk_expr dummy_loc (ELiteral (LInt n)) }
   | KW_TRUE { mk_expr dummy_loc (ELiteral (LBool true)) }
   | KW_FALSE { mk_expr dummy_loc (ELiteral (LBool false)) }
@@ -214,58 +305,37 @@ primary_expr:
   | name = IDENT { mk_expr dummy_loc (EVar name) }
   | name = IDENT LPAREN args = separated_list(COMMA, expr) RPAREN
     { mk_expr dummy_loc (ECall (name, args)) }
-  | e = expr LBRACK idx = expr RBRACK
+  | e = gen_expr(atom) LBRACK idx = expr RBRACK
     { mk_expr dummy_loc (EIndex (e, idx)) }
-  | e = expr DOT field = IDENT
+  | e = gen_expr(atom) DOT field = IDENT
     { mk_expr dummy_loc (EField (e, field)) }
-  | LPAREN e = expr RPAREN { e }
-  | name = IDENT LBRACE fields = separated_list(COMMA, struct_field) RBRACE
-    { mk_expr dummy_loc (EStruct (name, fields)) }
   | KW_ECHO LPAREN src = expr COMMA base = expr RPAREN
     { mk_expr dummy_loc (EEcho (src, base)) }
   | KW_ECHO_VISIBLE LPAREN e = expr RPAREN
     { mk_expr dummy_loc (EEchoVisible e) }
   | KW_ECHO_WITNESS LPAREN e = expr RPAREN
     { mk_expr dummy_loc (EEchoWitness e) }
+  | e1 = gen_expr(atom) PLUS e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Add, e1, e2)) }
+  | e1 = gen_expr(atom) MINUS e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Sub, e1, e2)) }
+  | e1 = gen_expr(atom) STAR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Mul, e1, e2)) }
+  | e1 = gen_expr(atom) SLASH e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Div, e1, e2)) }
+  | e1 = gen_expr(atom) PERCENT e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Mod, e1, e2)) }
+  | e1 = gen_expr(atom) EQ e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Eq, e1, e2)) }
+  | e1 = gen_expr(atom) NEQ e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Neq, e1, e2)) }
+  | e1 = gen_expr(atom) LT e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Lt, e1, e2)) }
+  | e1 = gen_expr(atom) LE e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Le, e1, e2)) }
+  | e1 = gen_expr(atom) GT e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Gt, e1, e2)) }
+  | e1 = gen_expr(atom) GE e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Ge, e1, e2)) }
+  | e1 = gen_expr(atom) AND e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (And, e1, e2)) }
+  | e1 = gen_expr(atom) OR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Or, e1, e2)) }
+  | e1 = gen_expr(atom) BIT_AND e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (BitAnd, e1, e2)) }
+  | e1 = gen_expr(atom) BIT_OR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (BitOr, e1, e2)) }
+  | e1 = gen_expr(atom) BIT_XOR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (BitXor, e1, e2)) }
+  | MINUS e = gen_expr(atom) %prec UMINUS { mk_expr dummy_loc (EUnop (Neg, e)) }
+  | NOT e = gen_expr(atom) { mk_expr dummy_loc (EUnop (Not, e)) }
+  | BIT_NOT e = gen_expr(atom) { mk_expr dummy_loc (EUnop (BitNot, e)) }
   ;
 
 struct_field:
   | name = IDENT COLON e = expr { (name, e) }
-  ;
-
-binary_expr:
-  | e1 = expr PLUS e2 = expr { mk_expr dummy_loc (EBinop (Add, e1, e2)) }
-  | e1 = expr MINUS e2 = expr { mk_expr dummy_loc (EBinop (Sub, e1, e2)) }
-  | e1 = expr STAR e2 = expr { mk_expr dummy_loc (EBinop (Mul, e1, e2)) }
-  | e1 = expr SLASH e2 = expr { mk_expr dummy_loc (EBinop (Div, e1, e2)) }
-  | e1 = expr PERCENT e2 = expr { mk_expr dummy_loc (EBinop (Mod, e1, e2)) }
-  | e1 = expr EQ e2 = expr { mk_expr dummy_loc (EBinop (Eq, e1, e2)) }
-  | e1 = expr NEQ e2 = expr { mk_expr dummy_loc (EBinop (Neq, e1, e2)) }
-  | e1 = expr LT e2 = expr { mk_expr dummy_loc (EBinop (Lt, e1, e2)) }
-  | e1 = expr LE e2 = expr { mk_expr dummy_loc (EBinop (Le, e1, e2)) }
-  | e1 = expr GT e2 = expr { mk_expr dummy_loc (EBinop (Gt, e1, e2)) }
-  | e1 = expr GE e2 = expr { mk_expr dummy_loc (EBinop (Ge, e1, e2)) }
-  | e1 = expr AND e2 = expr { mk_expr dummy_loc (EBinop (And, e1, e2)) }
-  | e1 = expr OR e2 = expr { mk_expr dummy_loc (EBinop (Or, e1, e2)) }
-  | e1 = expr BIT_AND e2 = expr { mk_expr dummy_loc (EBinop (BitAnd, e1, e2)) }
-  | e1 = expr BIT_OR e2 = expr { mk_expr dummy_loc (EBinop (BitOr, e1, e2)) }
-  | e1 = expr BIT_XOR e2 = expr { mk_expr dummy_loc (EBinop (BitXor, e1, e2)) }
-  ;
-
-unary_expr:
-  | MINUS e = expr %prec UMINUS { mk_expr dummy_loc (EUnop (Neg, e)) }
-  | NOT e = expr { mk_expr dummy_loc (EUnop (Not, e)) }
-  | BIT_NOT e = expr { mk_expr dummy_loc (EUnop (BitNot, e)) }
-  ;
-
-if_expr:
-  | KW_IF cond = expr then_e = block_expr KW_ELSE else_e = block_expr
-    { mk_expr dummy_loc (EIf (cond, then_e, else_e)) }
-  | KW_IF cond = expr then_e = block_expr KW_ELSE else_e = if_expr
-    { mk_expr dummy_loc (EIf (cond, then_e, else_e)) }
-  ;
-
-block_expr:
-  | LBRACE stmts = list(stmt) e = option(expr) RBRACE
-    { mk_expr dummy_loc (EBlock (stmts, e)) }
   ;

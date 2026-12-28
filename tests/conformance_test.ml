@@ -686,6 +686,55 @@ let test_echo_linear_loops () =
        return s + echo_visible(a); }")
 
 (* ============================================================================
+   TEST: Parsing of conditions, blocks with a value, and else-if
+   ============================================================================ *)
+
+let main body = "fn main() -> i64 { " ^ body ^ " }"
+
+let test_parse_condition_ends_at_brace () =
+  returns "a variable" 1L (main "let c = true; if c { return 1; } return 2;");
+  returns "a comparison ending in a variable" 1L
+    (main "let a = 1; let b = 2; if a < b { return 1; } return 2;");
+  returns "a parenthesised struct literal is still allowed" 1L
+    ("struct P { a: i64 } " ^ main "if (P { a: 1 }).a == 1 { return 1; } return 2;")
+
+let test_parse_block_value () =
+  returns "final expression" 6L (main "let y = { let x = 5; x + 1 }; return y;");
+  returns "if expression" 2L (main "let y = if false { 1 } else { 2 }; return y;");
+  returns "statements before each value" 7L
+    (main "let y = if true { let x = 6; x + 1 } else { let x = 2; x }; return y;");
+  returns "an if ending a block is its value" 3L
+    (main "let y = { if true { 3 } else { 4 } }; return y;");
+  returns "a statement if ending a block is not" 9L
+    (main "let mut z = 0; let u: () = { if true { z = 9; } }; return z;");
+  returns "an if with a value inside a larger expression" 11L
+    (main "return 10 + if true { 1 } else { 2 };")
+
+let test_parse_else_if () =
+  let pick n = Printf.sprintf
+    "fn f(n: i64) -> i64 { if n == 0 { return 10; } else if n == 1 { return 11; } \
+     else { return 12; } } fn main() -> i64 { return f(%d); }" n in
+  returns "first" 10L (pick 0);
+  returns "second" 11L (pick 1);
+  returns "last" 12L (pick 2);
+  returns "without a final else" 5L
+    (main "let mut x = 5; if false { x = 1; } else if false { x = 2; } return x;");
+  returns "as an expression" 2L
+    (main "let y = if false { 1 } else if true { 2 } else { 3 }; return y;")
+
+let test_parse_consecutive_statements () =
+  returns "an if does not swallow what follows" (-1L)
+    (main "let mut x = 0; if true { x = 1; } -x; return -x;");
+  returns "a block does not swallow what follows" 4L
+    (main "let mut x = 3; { x = 4; } (x); return x;")
+
+let test_parse_precedence () =
+  returns "arithmetic" 7L (main "return 1 + 2 * 3;");
+  returns "left associative" 5L (main "return 10 - 2 - 3;");
+  returns "field access binds tightest" (-3L)
+    ("struct P { a: i64 } " ^ main "let p = P { a: 4 }; return -p.a + 1;")
+
+(* ============================================================================
    TEST SUITE
    ============================================================================ *)
 
@@ -729,6 +778,13 @@ let () =
       Alcotest.test_case "linear echo: early return" `Quick test_echo_linear_return;
       Alcotest.test_case "linear echo: scopes" `Quick test_echo_linear_scopes;
       Alcotest.test_case "linear echo: loops" `Quick test_echo_linear_loops;
+    ];
+    "parsing", [
+      Alcotest.test_case "a condition ends at the brace" `Quick test_parse_condition_ends_at_brace;
+      Alcotest.test_case "blocks may have a value" `Quick test_parse_block_value;
+      Alcotest.test_case "else if" `Quick test_parse_else_if;
+      Alcotest.test_case "consecutive statements" `Quick test_parse_consecutive_statements;
+      Alcotest.test_case "operator precedence" `Quick test_parse_precedence;
     ];
     "echo-types", [
       Alcotest.test_case "echo program typechecks" `Quick test_echo_typechecks;
