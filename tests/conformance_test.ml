@@ -572,7 +572,16 @@ let test_missing_return () =
   returns "return on both branches" 3L
     "fn f(c: bool) -> i64 { if (c) { return 1; } else { return 2; } } \
      fn main() -> i64 { return f(true) + f(false); }";
-  accepts "a unit function may fall off its end" "fn main() -> () { }"
+  accepts "a unit function may fall off its end" "fn main() -> () { }";
+  returns "return inside an initializer" 1L
+    "fn main() -> i64 { let x = { return 1; }; }";
+  returns "return inside a call argument" 1L
+    "fn f(u: ()) -> () { } fn main() -> i64 { f({ return 1; }); }";
+  returns "return inside a condition" 1L
+    "fn f(u: ()) -> bool { return true; } \
+     fn main() -> i64 { if (f({ return 1; })) { } }";
+  rejects "a return in one branch of an initializer is not enough"
+    "fn main() -> i64 { let x = { if true { return 1; } }; }"
 
 let test_loop_variable () =
   returns "loop variable is readable" 10L
@@ -652,7 +661,15 @@ let test_echo_linear_return () =
        if true { return 0; } return echo_visible(a); }");
   returns "each path consumes it once" 10L (cargo
     "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); \
-       if true { return echo_visible(a); } return sink(a); }")
+       if true { return echo_visible(a); } return sink(a); }");
+  let two = "fn two(e: echo[Cargo, i64], u: ()) -> i64 { return echo_visible(e); } " in
+  rejects "return while an unnamed echo waits to be passed" (cargo (two ^
+    "fn main() -> i64 { return two(echo(Cargo { id: 1 }, 10), { return 0; }); }"));
+  rejects "return while a consumed variable waits to be passed" (cargo (two ^
+    "fn main() -> i64 { let a = echo(Cargo { id: 1 }, 10); \
+       return two(a, { return 0; }); }"));
+  returns "a later argument that does not return" 10L (cargo (two ^
+    "fn main() -> i64 { return two(echo(Cargo { id: 1 }, 10), ()); }"))
 
 let test_echo_linear_scopes () =
   rejects "shadowing a live echo" (cargo
