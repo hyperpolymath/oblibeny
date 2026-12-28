@@ -16,7 +16,7 @@
 set -euo pipefail
 
 command=${1:-} dir=${2:-}
-[ $# -ge 2 ] && shift 2
+[[ $# -ge 2 ]] && shift 2
 files="$dir.files"        # one "<sha256>  <file name>" per line
 packages="$dir.packages"  # one package name per line
 archives=/var/cache/apt/archives
@@ -41,7 +41,7 @@ case "$command" in
     mkdir -p "$dir"
     reused=0
     while read -r hash file; do
-      if [ -f "$dir/$file" ] && sha256sum --status -c <<<"$hash  $dir/$file"; then
+      if [[ -f "$dir/$file" ]] && sha256sum --status -c <<<"$hash  $dir/$file"; then
         sudo cp "$dir/$file" "$archives/"
         reused=$((reused + 1))
       fi
