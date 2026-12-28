@@ -265,19 +265,23 @@ trace_stmt:
    parentheses:
 
      expr       anything
-     stmt_expr  no [if] or block, which start a statement of their own
-     cond_expr  also no struct literal, so in [if c { ... }] the brace opens
-                the branch */
+     stmt_expr  does not start with an [if] or block, which would be a
+                statement of its own; later operands may be anything
+     cond_expr  no [if], block or struct literal anywhere, so in
+                [if c { ... }] the brace opens the branch
+
+   [first] is what may start the expression, [rest] what may start its other
+   operands. */
 expr:
-  | e = gen_expr(any_atom) { e }
+  | e = gen_expr(any_atom, any_atom) { e }
   ;
 
 stmt_expr:
-  | e = gen_expr(struct_atom) { e }
+  | e = gen_expr(struct_atom, any_atom) { e }
   ;
 
 cond_expr:
-  | e = gen_expr(paren_atom) { e }
+  | e = gen_expr(paren_atom, paren_atom) { e }
   ;
 
 paren_atom:
@@ -296,8 +300,8 @@ any_atom:
   | b = value_block { block_expr b }
   ;
 
-gen_expr(atom):
-  | e = atom { e }
+gen_expr(first, rest):
+  | e = first { e }
   | n = INT { mk_expr dummy_loc (ELiteral (LInt n)) }
   | KW_TRUE { mk_expr dummy_loc (ELiteral (LBool true)) }
   | KW_FALSE { mk_expr dummy_loc (ELiteral (LBool false)) }
@@ -305,9 +309,9 @@ gen_expr(atom):
   | name = IDENT { mk_expr dummy_loc (EVar name) }
   | name = IDENT LPAREN args = separated_list(COMMA, expr) RPAREN
     { mk_expr dummy_loc (ECall (name, args)) }
-  | e = gen_expr(atom) LBRACK idx = expr RBRACK
+  | e = gen_expr(first, rest) LBRACK idx = expr RBRACK
     { mk_expr dummy_loc (EIndex (e, idx)) }
-  | e = gen_expr(atom) DOT field = IDENT
+  | e = gen_expr(first, rest) DOT field = IDENT
     { mk_expr dummy_loc (EField (e, field)) }
   | KW_ECHO LPAREN src = expr COMMA base = expr RPAREN
     { mk_expr dummy_loc (EEcho (src, base)) }
@@ -315,25 +319,25 @@ gen_expr(atom):
     { mk_expr dummy_loc (EEchoVisible e) }
   | KW_ECHO_WITNESS LPAREN e = expr RPAREN
     { mk_expr dummy_loc (EEchoWitness e) }
-  | e1 = gen_expr(atom) PLUS e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Add, e1, e2)) }
-  | e1 = gen_expr(atom) MINUS e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Sub, e1, e2)) }
-  | e1 = gen_expr(atom) STAR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Mul, e1, e2)) }
-  | e1 = gen_expr(atom) SLASH e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Div, e1, e2)) }
-  | e1 = gen_expr(atom) PERCENT e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Mod, e1, e2)) }
-  | e1 = gen_expr(atom) EQ e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Eq, e1, e2)) }
-  | e1 = gen_expr(atom) NEQ e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Neq, e1, e2)) }
-  | e1 = gen_expr(atom) LT e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Lt, e1, e2)) }
-  | e1 = gen_expr(atom) LE e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Le, e1, e2)) }
-  | e1 = gen_expr(atom) GT e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Gt, e1, e2)) }
-  | e1 = gen_expr(atom) GE e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Ge, e1, e2)) }
-  | e1 = gen_expr(atom) AND e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (And, e1, e2)) }
-  | e1 = gen_expr(atom) OR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (Or, e1, e2)) }
-  | e1 = gen_expr(atom) BIT_AND e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (BitAnd, e1, e2)) }
-  | e1 = gen_expr(atom) BIT_OR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (BitOr, e1, e2)) }
-  | e1 = gen_expr(atom) BIT_XOR e2 = gen_expr(atom) { mk_expr dummy_loc (EBinop (BitXor, e1, e2)) }
-  | MINUS e = gen_expr(atom) %prec UMINUS { mk_expr dummy_loc (EUnop (Neg, e)) }
-  | NOT e = gen_expr(atom) { mk_expr dummy_loc (EUnop (Not, e)) }
-  | BIT_NOT e = gen_expr(atom) { mk_expr dummy_loc (EUnop (BitNot, e)) }
+  | e1 = gen_expr(first, rest) PLUS e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Add, e1, e2)) }
+  | e1 = gen_expr(first, rest) MINUS e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Sub, e1, e2)) }
+  | e1 = gen_expr(first, rest) STAR e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Mul, e1, e2)) }
+  | e1 = gen_expr(first, rest) SLASH e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Div, e1, e2)) }
+  | e1 = gen_expr(first, rest) PERCENT e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Mod, e1, e2)) }
+  | e1 = gen_expr(first, rest) EQ e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Eq, e1, e2)) }
+  | e1 = gen_expr(first, rest) NEQ e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Neq, e1, e2)) }
+  | e1 = gen_expr(first, rest) LT e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Lt, e1, e2)) }
+  | e1 = gen_expr(first, rest) LE e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Le, e1, e2)) }
+  | e1 = gen_expr(first, rest) GT e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Gt, e1, e2)) }
+  | e1 = gen_expr(first, rest) GE e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Ge, e1, e2)) }
+  | e1 = gen_expr(first, rest) AND e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (And, e1, e2)) }
+  | e1 = gen_expr(first, rest) OR e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (Or, e1, e2)) }
+  | e1 = gen_expr(first, rest) BIT_AND e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (BitAnd, e1, e2)) }
+  | e1 = gen_expr(first, rest) BIT_OR e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (BitOr, e1, e2)) }
+  | e1 = gen_expr(first, rest) BIT_XOR e2 = gen_expr(rest, rest) { mk_expr dummy_loc (EBinop (BitXor, e1, e2)) }
+  | MINUS e = gen_expr(rest, rest) %prec UMINUS { mk_expr dummy_loc (EUnop (Neg, e)) }
+  | NOT e = gen_expr(rest, rest) { mk_expr dummy_loc (EUnop (Not, e)) }
+  | BIT_NOT e = gen_expr(rest, rest) { mk_expr dummy_loc (EUnop (BitNot, e)) }
   ;
 
 struct_field:
