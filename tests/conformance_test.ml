@@ -708,7 +708,13 @@ let test_parse_block_value () =
   returns "a statement if ending a block is not" 9L
     (main "let mut z = 0; let u: () = { if true { z = 9; } }; return z;");
   returns "an if with a value inside a larger expression" 11L
-    (main "return 10 + if true { 1 } else { 2 };")
+    (main "return 10 + if true { 1 } else { 2 };");
+  returns "the same as the value of a block" 11L
+    (main "let y = { 10 + if true { 1 } else { 2 } }; return y;");
+  returns "a block as a later operand" 15L
+    (main "let y = { 3 * { let a = 5; a } }; return y;");
+  returns "a larger expression as a statement" 4L
+    (main "let x = 4; x + if true { 1 } else { 2 }; return x;")
 
 let test_parse_else_if () =
   let pick n = Printf.sprintf
@@ -791,6 +797,7 @@ let test_lsp_range () =
     Alcotest.(check position) "end is exclusive" (1, 18)
       (d.range.end_pos.line, d.range.end_pos.character)
   | ds -> Alcotest.failf "expected one diagnostic, got %d" (List.length ds)
+
 
 (* ============================================================================
    TEST SUITE
