@@ -758,6 +758,81 @@ let test_parse_precedence () =
     ("struct P { a: i64 } " ^ main "let p = P { a: 4 }; return -p.a + 1;")
 
 (* ============================================================================
+   TEST: Reversible updates have the inverse the contracts promise (R2, R3)
+   ============================================================================ *)
+
+let test_update_amount_excludes_target () =
+  let with_x stmt =
+    main (Printf.sprintf "let mut x = 5; let y = 3; %s return x;" stmt) in
+  List.iter (fun stmt -> rejects stmt (with_x stmt)) [
+    "incr(x, x);"; "decr(x, x);"; "x ^= x;"; "incr(x, 2 * (y + x));";
+    "incr(x, if x == 5 { 1 } else { 2 });"; "incr(x, { x = 1; 2 });" ];
+  returns "incr then decr" 5L (with_x "incr(x, y * 2); decr(x, y * 2);");
+  returns "xor twice" 5L (with_x "x ^= y + 1; x ^= y + 1;")
+
+(* ============================================================================
+   TEST: Errors point at the source
+   ============================================================================ *)
+
+let start_of (loc : Location.t) = (loc.loc_start.pos_line, loc.loc_start.pos_col)
+let position = Alcotest.(pair int int)
+
+let type_error_at msg expected src =
+  match Typecheck.typecheck_program (parse_ok src) with
+  | Ok () -> Alcotest.failf "%s: accepted" msg
+  | Error { items = d :: _ } -> Alcotest.check position msg expected (start_of d.location)
+  | Error { items = [] } -> Alcotest.failf "%s: no diagnostic" msg
+
+let test_type_error_location () =
+  type_error_at "expression" (3, 11) "fn main() -> () {\n  let x = 1;\n  let y = x + true;\n}";
+  type_error_at "statement" (3, 3) "fn main() -> () {\n  let x = 1;\n  x = 2;\n}";
+  type_error_at "a bad condition is reported at its if" (4, 8)
+    "/* a\n b */ fn main() -> () { // c\n  if true { }\n  else if (1) { }\n}"
+
+let test_syntax_error_location () =
+  let error_at msg expected src =
+    match Parse.parse_located src with
+    | Ok _ -> Alcotest.failf "%s: parsed" msg
+    | Error (_, loc) -> Alcotest.check position msg expected (start_of loc) in
+  error_at "unexpected token" (2, 11) "fn main() -> () {\n  let x = ;\n}";
+  error_at "unexpected end" (1, 18) "fn main() -> () {";
+  error_at "unknown character" (2, 3) "fn main() -> () {\n  $\n}"
+
+let test_recursion_location () =
+  let prog = parse_ok "fn f() -> () {\n  let a = 1;\n  f();\n}\nfn main() -> () { }" in
+  match List.find_map (function Ast.RecursiveCall { loc; _ } -> Some loc | _ -> None)
+          (Constrained_check.validate_program prog) with
+  | Some loc -> Alcotest.check position "the call" (3, 3) (start_of loc)
+  | None -> Alcotest.fail "recursion not reported"
+
+let test_lsp_range () =
+  match Lsp_diagnostics.get_diagnostics "file:///t.obl"
+          "fn main() -> () {\n  let x = 1 + true;\n}" with
+  | [ d ] ->
+    Alcotest.(check position) "start is 0-based" (1, 10)
+      (d.range.start_pos.line, d.range.start_pos.character);
+    Alcotest.(check position) "end is exclusive" (1, 18)
+      (d.range.end_pos.line, d.range.end_pos.character)
+  | ds -> Alcotest.failf "expected one diagnostic, got %d" (List.length ds)
+
+let test_lsp_range_is_utf16 () =
+  let start_and_end src =
+    match Lsp_diagnostics.get_diagnostics "file:///t.obl" src with
+    | [ d ] ->
+      ((d.range.start_pos.line, d.range.start_pos.character),
+       (d.range.end_pos.line, d.range.end_pos.character))
+    | ds -> Alcotest.failf "expected one diagnostic, got %d" (List.length ds) in
+  let check = Alcotest.(check (pair position position)) in
+  check "ASCII" ((0, 32), (0, 33))
+    (start_and_end "fn main() -> () { /*e*/ let x = ; }");
+  check "two bytes, one unit" ((0, 32), (0, 33))
+    (start_and_end "fn main() -> () { /*é*/ let x = ; }");
+  check "four bytes, two units" ((1, 17), (1, 18))
+    (start_and_end "/* é */ fn main() -> () {\n  /*😀*/ let x = ; }");
+  check "type error" ((0, 32), (0, 40))
+    (start_and_end "fn main() -> () { /*é*/ let x = 1 + true; }")
+
+(* ============================================================================
    TEST SUITE
    ============================================================================ *)
 
@@ -808,6 +883,16 @@ let () =
       Alcotest.test_case "else if" `Quick test_parse_else_if;
       Alcotest.test_case "consecutive statements" `Quick test_parse_consecutive_statements;
       Alcotest.test_case "operator precedence" `Quick test_parse_precedence;
+    ];
+    "reversibility", [
+      Alcotest.test_case "an update amount cannot read its target" `Quick test_update_amount_excludes_target;
+    ];
+    "locations", [
+      Alcotest.test_case "type errors" `Quick test_type_error_location;
+      Alcotest.test_case "syntax errors" `Quick test_syntax_error_location;
+      Alcotest.test_case "recursion" `Quick test_recursion_location;
+      Alcotest.test_case "language server range" `Quick test_lsp_range;
+      Alcotest.test_case "language server range is in UTF-16" `Quick test_lsp_range_is_utf16;
     ];
     "echo-types", [
       Alcotest.test_case "echo program typechecks" `Quick test_echo_typechecks;

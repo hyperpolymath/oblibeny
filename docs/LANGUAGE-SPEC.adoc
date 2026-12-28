@@ -199,6 +199,10 @@ swap(a, b);      // Self-inverse
 x ^= val;        // XOR assignment (self-inverse)
 ----
 
+The amount of `+incr+`, `+decr+` or `+^=+` may not mention the variable being
+updated. The inverse evaluates the amount again, so after `+incr(x, x)+` it
+would see the new `+x+` and `+decr(x, x)+` would give 0.
+
 ==== 4.3 Reversibility Guarantees
 
 The compiler ensures: 1. Every reversible operation has a well-defined
