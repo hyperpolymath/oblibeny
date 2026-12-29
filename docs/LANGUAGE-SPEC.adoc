@@ -178,6 +178,12 @@ times.
 * A non-copyable echo must be consumed exactly once on every path. It is
 dropped, which is an error, if it is still unconsumed at a `+return+`, at
 the end of the function, or at the end of a loop iteration that bound it.
+* The same holds for an echo in a struct field, which is tracked by its path,
+such as `+b.e+`. Using `+b+` uses every echo in it; reading an ordinary field
+such as `+b.n+` uses none. Reading one field of a struct that is not in a
+variable is rejected if another field holds a non-copyable echo.
+* `+echo_visible+` and `+echo_witness+` are rejected if the side they do not
+return holds a non-copyable echo.
 
 === 4. Reversible Operations
 

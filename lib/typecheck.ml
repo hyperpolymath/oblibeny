@@ -20,10 +20,15 @@ type binding = {
   id: int;
 }
 
+(** The fields leading from a value to an echo inside it, outermost first; [[]]
+    is the value itself *)
+type path = string list
+
 type type_env = {
   vars: binding Env.t;
   functions: (typ list * typ) Env.t;  (* (param types, return type) *)
   structs: (string * typ) list Env.t; (* struct name -> fields *)
+  struct_residues: path list Env.t;    (* struct name -> echoes inside it *)
   return_type: typ;                   (* of the function being checked *)
 }
 
@@ -31,6 +36,7 @@ let empty_env = {
   vars = Env.empty;
   functions = Env.empty;
   structs = Env.empty;
+  struct_residues = Env.empty;
   return_type = TPrim TUnit;
 }
 
@@ -96,8 +102,8 @@ let rec format_type = function
     state, trace state, or hidden capability -- it is a bounded pair of copyable
     observations, and the "no rhino" boundary stays intact.
 
-    This discipline is scoped to echo bindings only; all other variables keep
-    their existing unrestricted usage.
+    This discipline applies to echo bindings and to echoes held in struct
+    fields; everything else keeps its existing unrestricted usage.
     ========================================================================== *)
 
 (** A type is copyable when it can be duplicated without affine cost. *)
@@ -138,55 +144,115 @@ let is_comparable = function
    echo of what it loses".  Copyable echoes (e.g. echo[i64,i64]) are exempt,
    as are reversible primitives (incr/decr/swap/^=), which lose nothing.
 
-   Every non-copyable echo binding in scope is in one of two states:
+   A struct can hold echoes in its fields, so a binding has one residue for
+   each echo reachable through them: for [b : Outer] that may be [b.x] and
+   [b.inner.e].  Each residue in scope is in one of two states:
+
 
      live   bound, residue not yet consumed
      used   consumed; reading it again would duplicate the residue
 
    Both are keyed by [binding.id], not by name, so a shadowing binding never
-   changes the state of the one it hides.  A binding still live when control
-   leaves the function has lost its residue, which is an error.
+   changes the state of the one it hides.  A residue still live when control
+   leaves the function has been lost, which is an error.
    ========================================================================== *)
 
-module Ids = Map.Make(Int)
+module Residues = Map.Make(struct
+  type t = int * path  (* [binding.id], path *)
+  let compare = compare
+end)
 
 type echo_state = {
-  live: (string * Location.t) Ids.t;  (* id -> name, where bound *)
-  used: Location.t Ids.t;             (* id -> where used *)
+  live: (string * Location.t) Residues.t;  (* name, where bound *)
+  used: Location.t Residues.t;             (* where used *)
 }
 
-let no_echoes = { live = Ids.empty; used = Ids.empty }
+(** The non-copyable echoes inside a value of type [t] *)
+let rec residues env t : path list =
+  match t with
+  | TEcho _ when is_affine_echo t -> [[]]
+  | TArray (elem, _) when residues env elem <> [] -> [[]]
+  | TStruct name -> Option.value (Env.find_opt name env.struct_residues) ~default:[]
+  | _ -> []
+
+(** Work out the echoes inside each struct, once per struct.  A struct type that
+    contains itself has no values, so it counts as empty inside itself. *)
+let find_struct_residues env =
+  let rec visit env name =
+    match Env.find_opt name env.structs with
+    | Some fields when not (Env.mem name env.struct_residues) ->
+      let env = { env with struct_residues = Env.add name [] env.struct_residues } in
+      let env = List.fold_left (fun env (_, t) -> visit_type env t) env fields in
+      let paths = List.concat_map (fun (field, t) ->
+        List.map (fun path -> field :: path) (residues env t)) fields in
+      { env with struct_residues = Env.add name paths env.struct_residues }
+    | _ -> env
+  and visit_type env = function
+    | TStruct name -> visit env name
+    | TArray (elem, _) -> visit_type env elem
+    | _ -> env
+  in
+  Env.fold (fun name _ env -> visit env name) env.structs env
+
+let format_path name path = String.concat "." (name :: path)
+
+let no_echoes = { live = Residues.empty; used = Residues.empty }
 let echoes = ref no_echoes
 
-let live_bind name b loc =
-  if is_affine_echo b.typ then
-    echoes := { live = Ids.add b.id (name, loc) !echoes.live;
-                used = Ids.remove b.id !echoes.used }
+let live_bind env name b loc =
+  List.iter (fun path ->
+    let key = (b.id, path) in
+    echoes := { live = Residues.add key (format_path name path, loc) !echoes.live;
+                used = Residues.remove key !echoes.used }
+  ) (residues env b.typ)
 
 (** Join two alternative paths.  An echo consumed on one path only is both live
     and used afterwards, so neither using nor dropping it is accepted. *)
 let join_echoes s1 s2 =
   let either _ a _ = Some a in
-  { live = Ids.union either s1.live s2.live;
-    used = Ids.union either s1.used s2.used }
+  { live = Residues.union either s1.live s2.live;
+    used = Residues.union either s1.used s2.used }
 
-(** Record a use of [name]; raise if a non-copyable echo is used twice.
-    A first use also consumes the live residue. *)
-let affine_use name b loc =
-  if is_affine_echo b.typ then
-    if Ids.mem b.id !echoes.used then
+(** The type of field [field] of a value of type [t] *)
+let field_type env t field loc =
+  match t with
+  | TStruct name ->
+    (match Env.find_opt name env.structs with
+     | Some fields ->
+       (match List.assoc_opt field fields with
+        | Some field_t -> field_t
+        | None ->
+          raise (TypeError (
+            Printf.sprintf "struct %s has no field %s" name field, loc)))
+     | None ->
+       raise (TypeError (Printf.sprintf "undefined struct: %s" name, loc)))
+  | _ ->
+    raise (TypeError (
+      Printf.sprintf "field access requires struct type, got %s" (format_type t),
+      loc))
+
+(** Record a use of the value of type [t] at [path] inside [name]; raise if a
+    non-copyable echo in it is used twice.  A first use also consumes the live
+    residue. *)
+let affine_use env name b path t loc =
+  List.iter (fun inner ->
+    let echo_t = List.fold_left (fun t field -> field_type env t field loc) t inner in
+    let path = path @ inner in
+    let key = (b.id, path) in
+    if Residues.mem key !echoes.used then
       raise (TypeError (
         Printf.sprintf
           "echo value '%s' is affine and was already used; a non-copyable echo \
-           (%s) may be projected/used at most once" name (format_type b.typ),
-        loc))
-    else
-      echoes := { live = Ids.remove b.id !echoes.live;
-                  used = Ids.add b.id loc !echoes.used }
+           (%s) may be projected/used at most once"
+          (format_path name path) (format_type echo_t),
+        loc));
+    echoes := { live = Residues.remove key !echoes.live;
+                used = Residues.add key loc !echoes.used }
+  ) (residues env t)
 
 (** Drop discipline: no residue may be live when control leaves the function. *)
 let check_nothing_dropped () =
-  match Ids.min_binding_opt !echoes.live with
+  match Residues.min_binding_opt !echoes.live with
   | None -> ()
   | Some (_, (name, loc)) ->
     raise (TypeError (
@@ -202,7 +268,7 @@ let next_id = ref 0
 let bind env name typ ~is_mutable loc =
   incr next_id;
   let b = { typ; is_mutable; id = !next_id } in
-  live_bind name b loc;
+  live_bind env name b loc;
   { env with vars = Env.add name b env.vars }
 
 let find_var env name loc =
@@ -302,6 +368,14 @@ let check_alternatives (check1, returns1) (check2, returns2) =
   else if not returns1 then echoes := join_echoes after1 !echoes;
   (r1, r2)
 
+(** [Some (x, path)] if the expression is the variable [x] or a field of it *)
+let rec place expr =
+  match expr.expr_desc with
+  | EVar x -> Some (x, [])
+  | EField (e, field) ->
+    Option.map (fun (x, path) -> (x, path @ [field])) (place e)
+  | _ -> None
+
 (** Infer the type of an expression *)
 let rec infer_expr env expr =
   match expr.expr_desc with
@@ -311,7 +385,7 @@ let rec infer_expr env expr =
 
   | EVar name ->
     let b = find_var env name expr.expr_loc in
-    affine_use name b expr.expr_loc;
+    affine_use env name b [] b.typ expr.expr_loc;
     b.typ
 
   | EBinop (op, e1, e2) ->
@@ -433,32 +507,41 @@ let rec infer_expr env expr =
         Printf.sprintf "array index must be i64, got %s" (format_type idx_t),
         expr.expr_loc));
     (match arr_t with
-     | TArray (elem_t, _) -> elem_t
+     | TArray (elem_t, _) ->
+       if residues env elem_t <> [] then
+         raise (TypeError (
+           "an element holding a non-copyable echo cannot be taken out of an \
+            array: the echoes in the other elements would be lost",
+           expr.expr_loc));
+       elem_t
      | _ ->
        raise (TypeError (
          Printf.sprintf "index requires array type, got %s" (format_type arr_t),
          expr.expr_loc)))
 
-  | EField (e, field_name) ->
-    let t = infer_expr env e in
-    (match t with
-     | TStruct name ->
-       (match Env.find_opt name env.structs with
-        | Some fields ->
-          (match List.assoc_opt field_name fields with
-           | Some field_t -> field_t
-           | None ->
-             raise (TypeError (
-               Printf.sprintf "struct %s has no field %s" name field_name,
-               expr.expr_loc)))
-        | None ->
-          raise (TypeError (
-            Printf.sprintf "undefined struct: %s" name,
-            expr.expr_loc)))
-     | _ ->
-       raise (TypeError (
-         Printf.sprintf "field access requires struct type, got %s" (format_type t),
-         expr.expr_loc)))
+  | EField (e, field) ->
+    (match place expr with
+     | Some (name, path) ->
+       (* Reading a field of a variable uses only the echoes in that field. *)
+       let b = find_var env name expr.expr_loc in
+       let t = List.fold_left (fun t field ->
+         field_type env t field expr.expr_loc) b.typ path in
+       affine_use env name b path t expr.expr_loc;
+       t
+     | None ->
+       (* The rest of a temporary is gone once one field has been read. *)
+       let t = infer_expr env e in
+       let field_t = field_type env t field expr.expr_loc in
+       List.iter (function
+         | first :: _ as path when first <> field ->
+           raise (TypeError (
+             Printf.sprintf
+               "reading only '%s' discards the non-copyable echo in '%s'; bind \
+                the struct to a variable first" field (String.concat "." path),
+             expr.expr_loc))
+         | _ -> ()
+       ) (residues env t);
+       field_t)
 
   | EStruct (name, field_inits) ->
     (match Env.find_opt name env.structs with
@@ -506,7 +589,7 @@ let rec infer_expr env expr =
   | EEchoVisible e ->
     (* The visible projection recovers the surviving base value (lossy direction). *)
     (match infer_expr env e with
-     | TEcho (_, b) -> b
+     | TEcho (a, b) -> check_projection env ~lost:a ~kept_by:"echo_witness" expr; b
      | t ->
        raise (TypeError (
          Printf.sprintf "echo_visible requires an echo type, got %s" (format_type t),
@@ -515,11 +598,22 @@ let rec infer_expr env expr =
   | EEchoWitness e ->
     (* The witness projection recovers the retained proof-relevant source constraint. *)
     (match infer_expr env e with
-     | TEcho (a, _) -> a
+     | TEcho (a, b) -> check_projection env ~lost:b ~kept_by:"echo_visible" expr; a
      | t ->
        raise (TypeError (
          Printf.sprintf "echo_witness requires an echo type, got %s" (format_type t),
          expr.expr_loc)))
+
+(** A projection consumes the whole echo, so the side it does not return must
+    not hold an echo that nobody has consumed. *)
+and check_projection env ~lost ~kept_by expr =
+  if residues env lost <> [] then
+    raise (TypeError (
+      Printf.sprintf
+        "this projection discards a value of type %s, which holds a \
+         non-copyable echo that was never consumed; use %s instead"
+        (format_type lost) kept_by,
+      expr.expr_loc))
 
 (** Infer operands from left to right.  An echo that was already evaluated is
     live until the last operand is, so a [return] in a later one would drop it. *)
@@ -527,15 +621,13 @@ and infer_operands env exprs =
   let held = ref [] in
   let types = List.map (fun e ->
     let t = infer_expr env e in
-    if is_affine_echo t then begin
-      incr next_id;
-      held := !next_id :: !held;
-      echoes := { !echoes with
-        live = Ids.add !next_id ("(unnamed)", e.expr_loc) !echoes.live }
-    end;
+    incr next_id;
+    let b = { typ = t; is_mutable = false; id = !next_id } in
+    live_bind env "(unnamed)" b e.expr_loc;
+    held := b.id :: !held;
     t) exprs in
   echoes := { !echoes with
-    live = List.fold_left (fun live id -> Ids.remove id live) !echoes.live !held };
+    live = Residues.filter (fun (id, _) _ -> not (List.mem id !held)) !echoes.live };
   types
 
 (** Check statements and return updated environment *)
@@ -571,7 +663,8 @@ and check_stmt env stmt =
         stmt.stmt_loc));
     (* Overwrite discipline: reassigning a still-live non-copyable echo would
        silently discard its residue.  It must be consumed first. *)
-    if Ids.mem b.id !echoes.live then
+    if List.exists (fun path -> Residues.mem (b.id, path) !echoes.live)
+         (residues env b.typ) then
       raise (TypeError (
         Printf.sprintf
           "reassigning '%s' would discard a non-copyable echo whose residue \
@@ -579,7 +672,7 @@ and check_stmt env stmt =
            overwriting" name,
         stmt.stmt_loc));
     (* The assignment installs a fresh residue, consumable once more. *)
-    live_bind name b stmt.stmt_loc;
+    live_bind env name b stmt.stmt_loc;
     env
 
   | SIf (cond, then_stmts, else_stmts) ->
@@ -600,26 +693,30 @@ and check_stmt env stmt =
     let body_env = bind env var (TPrim TI64) ~is_mutable:false stmt.stmt_loc in
     ignore (check_stmts body_env body_stmts);
     Env.iter (fun name b ->
-      match Ids.find_opt b.id !echoes.used with
-      | Some loc when not (Ids.mem b.id before.used) ->
-        raise (TypeError (
-          Printf.sprintf
-            "non-copyable echo '%s' is used inside a loop body; it would be \
-             consumed on every iteration" name,
-          loc))
-      | _ ->
-        if Ids.mem b.id !echoes.live && not (Ids.mem b.id before.live) then
+      List.iter (fun path ->
+        let key = (b.id, path) in
+        match Residues.find_opt key !echoes.used with
+        | Some loc when not (Residues.mem key before.used) ->
           raise (TypeError (
             Printf.sprintf
-              "non-copyable echo '%s' is assigned inside a loop body without \
-               being consumed there; the next iteration would discard it" name,
-            stmt.stmt_loc))
+              "non-copyable echo '%s' is used inside a loop body; it would be \
+               consumed on every iteration" (format_path name path),
+            loc))
+        | _ ->
+          if Residues.mem key !echoes.live && not (Residues.mem key before.live) then
+            raise (TypeError (
+              Printf.sprintf
+                "non-copyable echo '%s' is assigned inside a loop body without \
+                 being consumed there; the next iteration would discard it"
+                (format_path name path),
+              stmt.stmt_loc))
+      ) (residues env b.typ)
     ) env.vars;
     env
 
   | SExpr e ->
     let t = infer_expr env e in
-    if is_affine_echo t then
+    if residues env t <> [] then
       raise (TypeError (
         Printf.sprintf
           "this statement discards a non-copyable echo (%s) whose residue was \
@@ -651,16 +748,21 @@ and check_stmt env stmt =
         stmt.stmt_loc));
     (* The residues change places, so their states do too: otherwise a used
        echo could be read again through the other name. *)
-    let exchange m =
-      let put id v m = match v with Some v -> Ids.add id v m | None -> Ids.remove id m in
-      let va = Ids.find_opt ba.id m and vb = Ids.find_opt bb.id m in
-      put ba.id vb (put bb.id va m)
+    let exchange rename_a rename_b m =
+      let put key v m = match v with
+        | Some v -> Residues.add key v m
+        | None -> Residues.remove key m in
+      List.fold_left (fun m path ->
+        let ka = (ba.id, path) and kb = (bb.id, path) in
+        let va = Residues.find_opt ka m and vb = Residues.find_opt kb m in
+        put ka (Option.map (rename_a path) vb) (put kb (Option.map (rename_b path) va) m)
+      ) m (residues env ba.typ)
     in
-    let rename id name m =
-      Ids.update id (Option.map (fun (_, loc) -> (name, loc))) m in
+    let rename name path (_, loc) = (format_path name path, loc) in
+    let same _ v = v in
     echoes := {
-      live = rename ba.id a (rename bb.id b (exchange !echoes.live));
-      used = exchange !echoes.used };
+      live = exchange (rename a) (rename b) !echoes.live;
+      used = exchange same same !echoes.used };
     env
 
   | SIncr (name, delta) | SDecr (name, delta) ->
@@ -731,6 +833,7 @@ let typecheck_program program =
         { env with structs = Env.add name fields env.structs }
       | _ -> env
     ) empty_env program.declarations in
+    let env = find_struct_residues env in
 
     (* Second pass: collect function signatures *)
     let env = List.fold_left (fun env decl ->
