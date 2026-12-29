@@ -150,7 +150,7 @@ trusting a package with anything.
 
 - link:../TUTORIAL.adoc[The tutorial] — hands-on, part by part.
 - link:../../examples/[examples/] — including `alib/` (arithmetic, comparison,
-  logical operations), `swap.obl`, `struct_demo.obl`, `temperature-monitor.obl`,
+  logical operations), `swap.obl`, `struct_demo.obl`,
   `xor_cipher.obl`.
 - link:../LANGUAGE-SPEC.adoc[The language specification] — reference.
 - link:developers.adoc[Developer path] — how the compiler and proofs work.
