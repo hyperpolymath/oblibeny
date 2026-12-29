@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+= Factory-form sketches
+
+These two programs are written in the factory-form syntax. They are design
+sketches: the current parser rejects both with a syntax error, so they are
+kept here and not in link:../../examples/[`examples/`].
+
+* link:crypto-xor.obl[`crypto-xor.obl`]: XOR encryption with key rotation.
+* link:temperature-monitor.obl[`temperature-monitor.obl`]: sensor readings sent over a network.
