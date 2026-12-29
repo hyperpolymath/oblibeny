@@ -912,6 +912,14 @@ let test_echo_projection_keeps_residue () =
     (boxed (main "return take(echo_witness(echo(mk(10), 2)));"))
 
 let test_echo_field_types () =
+  returns "a struct without an echo may be reused (contract A2)" 4L
+    ("struct S { n: i64 } fn f(s: S) -> i64 { return s.n; } "
+     ^ main "let s = S { n: 1 }; let t = s; return f(s) + f(s) + s.n + t.n;");
+  accepts "a struct without an echo may be dropped (contract A2)"
+    ("struct S { n: i64 } " ^ main "let s = S { n: 1 }; return 0;");
+  rejects "a struct still makes an echo non-copyable (contract A2)"
+    ("struct S { n: i64 } " ^ main "let e = echo(S { n: 1 }, 1); \
+                                    return echo_visible(e) + echo_visible(e);");
   rejects "an array element would leave the others behind"
     (boxed "fn f(a: [Box; 2]) -> i64 { return take(a[0]); } fn main() -> () { }");
   accepts "a copyable echo in a field is unrestricted"

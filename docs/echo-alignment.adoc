@@ -216,7 +216,8 @@ struct are independent and ordinary fields stay free to read.
 Otherwise `+echo_visible(echo(b, 1))+` would lose the echo in `+b+`.
 
 This covers echoes _inside_ structs. A struct without echoes can still be used
-any number of times, although contract A2 says it is affine.
+any number of times. Contract A2 used to say every struct is affine, which was
+never enforced; it now describes this rule.
 
 Pinned by the five conformance tests named _echo in a struct_ and _echo
 projection keeps a nested echo_.
