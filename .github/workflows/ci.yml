@@ -36,13 +36,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Install OCaml toolchain (apt)
+      # The toolchain is a large download, and a slow Ubuntu mirror has run
+      # this job into its time limit. The key changes when any package does.
+      - name: List OCaml packages
+        id: apt
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          key=$(scripts/ci-apt-cache.sh plan ~/.cache/ci-debs \
             ocaml ocaml-dune menhir libmenhir-ocaml-dev libyojson-ocaml-dev \
             libsedlex-ocaml-dev libppx-deriving-ocaml-dev \
-            libppx-deriving-yojson-ocaml-dev libalcotest-ocaml-dev ocaml-findlib
+            libppx-deriving-yojson-ocaml-dev libalcotest-ocaml-dev ocaml-findlib)
+          echo "key=$key" >>"$GITHUB_OUTPUT"
+
+      - name: Cache OCaml packages
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ci-debs
+          key: ocaml-debs-${{ steps.apt.outputs.key }}
+          restore-keys: ocaml-debs-
+
+      - name: Install OCaml toolchain (apt)
+        run: scripts/ci-apt-cache.sh install ~/.cache/ci-debs
 
       - name: Build
         run: dune build
