@@ -832,6 +832,125 @@ let test_lsp_range_is_utf16 () =
   check "type error" ((0, 32), (0, 40))
     (start_and_end "fn main() -> () { /*é*/ let x = 1 + true; }")
 
+(* A non-copyable echo in a struct field follows the same rule, field by field. *)
+let boxed body =
+  cargo ("struct Box { e: echo[Cargo, i64], n: i64 } struct Outer { b: Box, m: i64 } \
+          struct Pair { x: echo[Cargo, i64], y: echo[Cargo, i64] } \
+          fn mk(v: i64) -> Box { return Box { e: echo(Cargo { id: 1 }, v), n: 5 }; } \
+          fn take(b: Box) -> i64 { return echo_visible(b.e); } " ^ body)
+
+let test_echo_field_used_once () =
+  let main body = boxed (main body) in
+  returns "ordinary fields stay readable before and after" 20L
+    (main "let b = mk(10); let k = b.n; return k + echo_visible(b.e) + b.n;");
+  returns "the whole struct may be passed on" 10L (main "let b = mk(10); return take(b);");
+  returns "each field has its own state" 30L
+    (main "let p = Pair { x: echo(Cargo { id: 1 }, 10), y: echo(Cargo { id: 2 }, 20) }; \
+           return echo_visible(p.x) + echo_visible(p.y);");
+  returns "nested field" 11L
+    (main "let o = Outer { b: mk(10), m: 1 }; return echo_visible(o.b.e) + o.m;");
+  rejects "field read twice"
+    (main "let b = mk(10); return echo_visible(b.e) + echo_visible(b.e);");
+  rejects "nested field read twice"
+    (main "let o = Outer { b: mk(10), m: 1 }; \
+           return echo_visible(o.b.e) + echo_visible(o.b.e);");
+  rejects "read through a copy of the struct"
+    (main "let b = mk(10); let c = b; return echo_visible(b.e) + echo_visible(c.e);");
+  rejects "struct passed on after its field was read"
+    (main "let b = mk(10); return echo_visible(b.e) + take(b);");
+  rejects "field read after an inner struct was moved out"
+    (main "let o = Outer { b: mk(10), m: 1 }; return take(o.b) + echo_visible(o.b.e);")
+
+let test_echo_field_not_dropped () =
+  rejects "never read" (boxed (main "let b = mk(10); return b.n;"));
+  rejects "only one of two read" (boxed (main
+    "let p = Pair { x: echo(Cargo { id: 1 }, 10), y: echo(Cargo { id: 2 }, 20) }; \
+     return echo_visible(p.x);"));
+  rejects "by a parameter" (boxed ("fn f(b: Box) -> i64 { return b.n; } " ^ main "return f(mk(10));"));
+  rejects "by an expression statement" (boxed (main "mk(10); return 0;"));
+  rejects "by overwriting"
+    (boxed (main "let mut b = mk(10); b = mk(20); return echo_visible(b.e);"));
+  returns "overwriting after consuming" 30L
+    (boxed (main "let mut b = mk(10); let x = echo_visible(b.e); b = mk(20); \
+                  return x + echo_visible(b.e);"));
+  rejects "by reading another field of a temporary" (boxed (main "return mk(10).n;"));
+  returns "reading the echo of a temporary" 10L
+    (boxed (main "return echo_visible(mk(10).e);"));
+  rejects "by an early return" (boxed (main
+    "let b = mk(10); if true { return 0; } return echo_visible(b.e);"));
+  rejects "by a return in a later operand" (boxed
+    ("fn two(b: Box, u: ()) -> i64 { return take(b); } " ^ main "return two(mk(10), { return 0; });"))
+
+let test_echo_field_swap_and_loops () =
+  let main body = boxed (main body) in
+  rejects "swap does not refresh a used field"
+    (main "let mut a = mk(10); let mut b = mk(20); let x = echo_visible(a.e); \
+           swap(a, b); return x + echo_visible(b.e);");
+  returns "the unused field is usable under its new name" 30L
+    (main "let mut a = mk(10); let mut b = mk(20); let x = echo_visible(a.e); \
+           swap(a, b); return x + echo_visible(a.e);");
+  rejects "read in a loop"
+    (main "let b = mk(10); let mut s = 0; \
+           for i in 0..3 { s = s + echo_visible(b.e); } return s;");
+  rejects "overwritten by the next iteration"
+    (main "let mut b = mk(10); let x = echo_visible(b.e); \
+           for i in 0..3 { b = mk(20); } return echo_visible(b.e);");
+  returns "ordinary field read in a loop" 25L
+    (main "let b = mk(10); let mut s = 0; for i in 0..3 { s = s + b.n; } \
+           return s + echo_visible(b.e);")
+
+let test_echo_projection_keeps_residue () =
+  rejects "visible side drops an echo in the witness"
+    (boxed (main "return echo_visible(echo(echo(Cargo { id: 1 }, 10), 2));"));
+  rejects "visible side drops a struct with an echo"
+    (boxed (main "return echo_visible(echo(mk(10), 2));"));
+  rejects "witness side drops an echo in the visible side"
+    (boxed (main "return echo_witness(echo(2, echo(Cargo { id: 1 }, 10)));"));
+  returns "projecting to the inner echo" 10L
+    (boxed (main "return echo_visible(echo_witness(echo(echo(Cargo { id: 1 }, 10), 2)));"));
+  returns "projecting to the struct" 10L
+    (boxed (main "return take(echo_witness(echo(mk(10), 2)));"))
+
+let test_echo_field_types () =
+  returns "a struct without an echo may be reused (contract A2)" 4L
+    ("struct S { n: i64 } fn f(s: S) -> i64 { return s.n; } "
+     ^ main "let s = S { n: 1 }; let t = s; return f(s) + f(s) + s.n + t.n;");
+  accepts "a struct without an echo may be dropped (contract A2)"
+    ("struct S { n: i64 } " ^ main "let s = S { n: 1 }; return 0;");
+  rejects "a struct still makes an echo non-copyable (contract A2)"
+    ("struct S { n: i64 } " ^ main "let e = echo(S { n: 1 }, 1); \
+                                    return echo_visible(e) + echo_visible(e);");
+  rejects "an array element would leave the others behind"
+    (boxed "fn f(a: [Box; 2]) -> i64 { return take(a[0]); } fn main() -> () { }");
+  accepts "a copyable echo in a field is unrestricted"
+    "struct C { e: echo[i64, i64] } fn main() -> i64 { let c = C { e: echo(1, 2) }; \
+     return echo_visible(c.e) + echo_witness(c.e); }";
+  accepts "a struct type may mention itself"
+    "struct L { next: L, n: i64 } fn f(l: L) -> i64 { return l.n; } fn main() -> () { }";
+  rejects "a struct reached through one that mentions itself still holds its echo"
+    (cargo "struct A { b: B, e: echo[Cargo, i64] } struct B { a: A } \
+            fn f(b: B) -> () { } fn main() -> () { }")
+
+(* A value of type S60 would hold 2^60 echoes, so they can never be listed. *)
+let test_echo_deeply_nested_structs () =
+  let level i = Printf.sprintf "struct S%d { a: S%d, b: S%d } " i (i - 1) (i - 1) in
+  let deep functions =
+    cargo ("struct S0 { e: echo[Cargo, i64] } "
+           ^ String.concat "" (List.init 60 (fun i -> level (i + 1)))
+           ^ functions ^ " fn main() -> () { }") in
+  accepts "only declared" (deep "");
+  accepts "passed on whole" (deep "fn f(s: S60) -> S60 { let t = s; return t; }");
+  accepts "taken apart and rebuilt"
+    (deep "fn f(s: S60) -> S60 { return S60 { a: s.b, b: S59 { a: s.a.b, b: s.a.a } }; }");
+  accepts "swapped, branched on and reassigned"
+    (deep "struct P { x: S60, y: S60 } fn f(s: S60, t: S60, c: bool) -> P { swap(s, t); \
+           if c { s = S60 { a: s.b, b: s.a }; } for i in 0..3 { let n = i; } \
+           return P { x: s, y: t }; }");
+  rejects "dropped" (deep "fn f(s: S60) -> () { }");
+  rejects "half dropped" (deep "fn f(s: S60) -> S59 { return s.a; }");
+  rejects "passed on after a part was moved out"
+    (deep "fn f(s: S60) -> S60 { let t = s.a.b; return s; }")
+
 (* ============================================================================
    TEST SUITE
    ============================================================================ *)
@@ -876,6 +995,12 @@ let () =
       Alcotest.test_case "linear echo: early return" `Quick test_echo_linear_return;
       Alcotest.test_case "linear echo: scopes" `Quick test_echo_linear_scopes;
       Alcotest.test_case "linear echo: loops" `Quick test_echo_linear_loops;
+      Alcotest.test_case "echo in a struct: used once" `Quick test_echo_field_used_once;
+      Alcotest.test_case "echo in a struct: not dropped" `Quick test_echo_field_not_dropped;
+      Alcotest.test_case "echo in a struct: swap and loops" `Quick test_echo_field_swap_and_loops;
+      Alcotest.test_case "echo projection keeps a nested echo" `Quick test_echo_projection_keeps_residue;
+      Alcotest.test_case "echo in deeply nested structs" `Quick test_echo_deeply_nested_structs;
+      Alcotest.test_case "echo in a struct: types" `Quick test_echo_field_types;
     ];
     "parsing", [
       Alcotest.test_case "a condition ends at the brace" `Quick test_parse_condition_ends_at_brace;

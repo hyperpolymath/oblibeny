@@ -203,3 +203,21 @@ Enforced in `+lib/typecheck.ml+` (the `+live_echoes+` tracker beside
 `+affine_used+`); pinned by conformance tests _non-copyable echo: drop
 without consume rejected_, _overwrite live value rejected_, and
 _overwrite after consume ok_.
+
+=== Update 2026-12-29 — echoes held in structs
+
+The exactly-once rule now follows a non-copyable echo into struct fields.
+Before, an echo could be read any number of times, or dropped, by storing it
+in a struct first.
+
+* Each echo is tracked by its path (`+b.e+`, `+o.b.e+`), so two echoes in one
+struct are independent and ordinary fields stay free to read.
+* A projection may not discard a side that itself holds a non-copyable echo.
+Otherwise `+echo_visible(echo(b, 1))+` would lose the echo in `+b+`.
+
+This covers echoes _inside_ structs. A struct without echoes can still be used
+any number of times. Contract A2 used to say every struct is affine, which was
+never enforced; it now describes this rule.
+
+Pinned by the six conformance tests named _echo in a struct_, _echo projection
+keeps a nested echo_ and _echo in deeply nested structs_.
