@@ -927,11 +927,29 @@ let test_echo_field_types () =
      return echo_visible(c.e) + echo_witness(c.e); }";
   accepts "a struct type may mention itself"
     "struct L { next: L, n: i64 } fn f(l: L) -> i64 { return l.n; } fn main() -> () { }";
-  (* Following every path here would take 2^60 steps. *)
+  rejects "a struct reached through one that mentions itself still holds its echo"
+    (cargo "struct A { b: B, e: echo[Cargo, i64] } struct B { a: A } \
+            fn f(b: B) -> () { } fn main() -> () { }")
+
+(* A value of type S60 would hold 2^60 echoes, so they can never be listed. *)
+let test_echo_deeply_nested_structs () =
   let level i = Printf.sprintf "struct S%d { a: S%d, b: S%d } " i (i - 1) (i - 1) in
-  accepts "deeply nested structs are checked quickly"
-    ("struct S0 { n: i64 } " ^ String.concat "" (List.init 60 (fun i -> level (i + 1)))
-     ^ "fn f(s: S60) -> () { } fn main() -> () { }")
+  let deep functions =
+    cargo ("struct S0 { e: echo[Cargo, i64] } "
+           ^ String.concat "" (List.init 60 (fun i -> level (i + 1)))
+           ^ functions ^ " fn main() -> () { }") in
+  accepts "only declared" (deep "");
+  accepts "passed on whole" (deep "fn f(s: S60) -> S60 { let t = s; return t; }");
+  accepts "taken apart and rebuilt"
+    (deep "fn f(s: S60) -> S60 { return S60 { a: s.b, b: S59 { a: s.a.b, b: s.a.a } }; }");
+  accepts "swapped, branched on and reassigned"
+    (deep "struct P { x: S60, y: S60 } fn f(s: S60, t: S60, c: bool) -> P { swap(s, t); \
+           if c { s = S60 { a: s.b, b: s.a }; } for i in 0..3 { let n = i; } \
+           return P { x: s, y: t }; }");
+  rejects "dropped" (deep "fn f(s: S60) -> () { }");
+  rejects "half dropped" (deep "fn f(s: S60) -> S59 { return s.a; }");
+  rejects "passed on after a part was moved out"
+    (deep "fn f(s: S60) -> S60 { let t = s.a.b; return s; }")
 
 (* ============================================================================
    TEST SUITE
@@ -981,6 +999,7 @@ let () =
       Alcotest.test_case "echo in a struct: not dropped" `Quick test_echo_field_not_dropped;
       Alcotest.test_case "echo in a struct: swap and loops" `Quick test_echo_field_swap_and_loops;
       Alcotest.test_case "echo projection keeps a nested echo" `Quick test_echo_projection_keeps_residue;
+      Alcotest.test_case "echo in deeply nested structs" `Quick test_echo_deeply_nested_structs;
       Alcotest.test_case "echo in a struct: types" `Quick test_echo_field_types;
     ];
     "parsing", [

@@ -219,5 +219,5 @@ This covers echoes _inside_ structs. A struct without echoes can still be used
 any number of times. Contract A2 used to say every struct is affine, which was
 never enforced; it now describes this rule.
 
-Pinned by the five conformance tests named _echo in a struct_ and _echo
-projection keeps a nested echo_.
+Pinned by the six conformance tests named _echo in a struct_, _echo projection
+keeps a nested echo_ and _echo in deeply nested structs_.

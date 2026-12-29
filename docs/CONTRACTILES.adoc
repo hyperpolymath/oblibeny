@@ -322,7 +322,7 @@ It is tracked by its path, such as `b.e`:
 - reading a field that holds no echo uses none.
 
 *[ENFORCED]* +
-Enforced by: `lib/typecheck.ml` (`is_copyable`, `TStruct` case; `residues`) +
+Enforced by: `lib/typecheck.ml` (`is_copyable`, `TStruct` case; `holds_echo`) +
 Pinned by: the _echo in a struct_ conformance tests
 
 === A3 — Arrays Are Non-Copyable
@@ -486,7 +486,7 @@ and the source responsible for enforcement.
 |E6 |SEMANTIC |`src/static_analysis.ml` |`size_of TEcho` formula
 |E7 |SEMANTIC |`docs/specs/echo-6a2.adoc` |Design intent; no proof check
 |A1 |ENFORCED |`src/typechecker.ml` |`is_copyable` primitive cases
-|A2 |ENFORCED |`lib/typecheck.ml` |`is_copyable (TStruct _) = false`; echoes in fields via `residues`
+|A2 |ENFORCED |`lib/typecheck.ml` |`is_copyable (TStruct _) = false`; echoes in fields via `holds_echo`
 |A3 |ENFORCED |`src/typechecker.ml` |`is_copyable ArrayType = false`
 |A4 |ENFORCED |`src/typechecker.ml` |`is_copyable {Trace,Ref,Fun} = false`
 |A5 |ENFORCED |`src/typechecker.ml` |`is_copyable TEcho` derived case

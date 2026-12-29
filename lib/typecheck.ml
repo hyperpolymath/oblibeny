@@ -28,7 +28,7 @@ type type_env = {
   vars: binding Env.t;
   functions: (typ list * typ) Env.t;  (* (param types, return type) *)
   structs: (string * typ) list Env.t; (* struct name -> fields *)
-  struct_residues: path list Env.t;    (* struct name -> echoes inside it *)
+  echo_fields: string Env.t;          (* struct name -> a field leading to an echo *)
   return_type: typ;                   (* of the function being checked *)
 }
 
@@ -36,7 +36,7 @@ let empty_env = {
   vars = Env.empty;
   functions = Env.empty;
   structs = Env.empty;
-  struct_residues = Env.empty;
+  echo_fields = Env.empty;
   return_type = TPrim TUnit;
 }
 
@@ -152,66 +152,127 @@ let is_comparable = function
      live   bound, residue not yet consumed
      used   consumed; reading it again would duplicate the residue
 
-   Both are keyed by [binding.id], not by name, so a shadowing binding never
+   States are keyed by [binding.id], not by name, so a shadowing binding never
    changes the state of the one it hides.  A residue still live when control
    leaves the function has been lost, which is an error.
+
+   A few struct declarations can describe a value holding exponentially many
+   echoes, so they are never listed.  A value starts with one state for all of
+   them, which is split by field only where the program names a field.
    ========================================================================== *)
 
-module Residues = Map.Make(struct
-  type t = int * path  (* [binding.id], path *)
-  let compare = compare
-end)
+module Ids = Map.Make(Int)
 
+(** After alternative paths join, an echo can be both live and used *)
 type echo_state = {
-  live: (string * Location.t) Residues.t;  (* name, where bound *)
-  used: Location.t Residues.t;             (* where used *)
+  live: Location.t option;  (* where bound *)
+  used: Location.t option;  (* where used *)
 }
 
-(** The non-copyable echoes inside a value of type [t] *)
-let rec residues env t : path list =
+(** The states of the echoes inside one value *)
+type echo_tree =
+  | Same of echo_state          (* every echo in it has this state *)
+  | Split of echo_tree Env.t    (* by field; fields without an echo are absent *)
+
+type residue = {
+  owner: string;                (* name of the binding *)
+  owner_type: typ;
+  tree: echo_tree;
+}
+
+(** Whether a value of type [t] holds a non-copyable echo *)
+let rec holds_echo env t =
   match t with
-  | TEcho _ when is_affine_echo t -> [[]]
-  | TArray (elem, _) when residues env elem <> [] -> [[]]
-  | TStruct name -> Option.value (Env.find_opt name env.struct_residues) ~default:[]
+  | TEcho _ -> is_affine_echo t
+  | TArray (elem, _) -> holds_echo env elem
+  | TStruct name -> Env.mem name env.echo_fields
+  | _ -> false
+
+let struct_fields env = function
+  | TStruct name -> Option.value (Env.find_opt name env.structs) ~default:[]
   | _ -> []
 
-(** Work out the echoes inside each struct, once per struct.  A struct type that
-    contains itself has no values, so it counts as empty inside itself. *)
-let find_struct_residues env =
-  let rec visit env name =
-    match Env.find_opt name env.structs with
-    | Some fields when not (Env.mem name env.struct_residues) ->
-      let env = { env with struct_residues = Env.add name [] env.struct_residues } in
-      let env = List.fold_left (fun env (_, t) -> visit_type env t) env fields in
-      let paths = List.concat_map (fun (field, t) ->
-        List.map (fun path -> field :: path) (residues env t)) fields in
-      { env with struct_residues = Env.add name paths env.struct_residues }
-    | _ -> env
-  and visit_type env = function
-    | TStruct name -> visit env name
-    | TArray (elem, _) -> visit_type env elem
-    | _ -> env
+(** Find the structs that hold an echo, working outwards from those with one
+    directly in a field.  Each struct is entered once, with a field whose own
+    struct was entered before it, so following [echo_fields] always ends. *)
+let find_echo_fields env =
+  let rec element = function TArray (elem, _) -> element elem | t -> t in
+  let containers = Env.fold (fun name fields acc ->
+    List.fold_left (fun acc (field, t) ->
+      match element t with
+      | TStruct inner ->
+        Env.update inner (fun l -> Some ((name, field) :: Option.value l ~default:[])) acc
+      | _ -> acc) acc fields) env.structs Env.empty in
+  let rec visit found = function
+    | [] -> found
+    | (name, _) :: rest when Env.mem name found -> visit found rest
+    | (name, field) :: rest ->
+      let outer = Option.value (Env.find_opt name containers) ~default:[] in
+      visit (Env.add name field found) (List.rev_append outer rest)
   in
-  Env.fold (fun name _ env -> visit env name) env.structs env
+  let direct = Env.fold (fun name fields acc ->
+    match List.find_opt (fun (_, t) -> is_affine_echo (element t)) fields with
+    | Some (field, _) -> (name, field) :: acc
+    | None -> acc) env.structs [] in
+  { env with echo_fields = visit Env.empty direct }
+
+(** The path to one of the echoes inside a value of type [t], for messages *)
+let rec an_echo_in env t =
+  match t with
+  | TStruct name ->
+    (match Env.find_opt name env.echo_fields with
+     | Some field ->
+       let inner = List.assoc_opt field (struct_fields env t) in
+       field :: Option.fold ~none:[] ~some:(an_echo_in env) inner
+     | None -> [])
+  | _ -> []
+
+(** The states of the echoes in a value of type [t], by field *)
+let by_field env t = function
+  | Split fields -> fields
+  | Same _ as state ->
+    List.fold_left (fun acc (field, field_t) ->
+      if holds_echo env field_t then Env.add field state acc else acc
+    ) Env.empty (struct_fields env t)
+
+(** The path to an echo for which [test] gives a result, with that result *)
+let rec find_echo env test t = function
+  | Same state -> Option.map (fun x -> (an_echo_in env t, x)) (test state)
+  | Split fields ->
+    Seq.find_map (fun (field, sub) ->
+      Option.bind (List.assoc_opt field (struct_fields env t)) (fun field_t ->
+        Option.map (fun (path, x) -> (field :: path, x))
+          (find_echo env test field_t sub))
+    ) (Env.to_seq fields)
+
+let live state = state.live
+let used state = state.used
 
 let format_path name path = String.concat "." (name :: path)
 
-let no_echoes = { live = Residues.empty; used = Residues.empty }
-let echoes = ref no_echoes
+let echoes : residue Ids.t ref = ref Ids.empty
 
 let live_bind env name b loc =
-  List.iter (fun path ->
-    let key = (b.id, path) in
-    echoes := { live = Residues.add key (format_path name path, loc) !echoes.live;
-                used = Residues.remove key !echoes.used }
-  ) (residues env b.typ)
+  if holds_echo env b.typ then
+    echoes := Ids.add b.id
+      { owner = name; owner_type = b.typ; tree = Same { live = Some loc; used = None } }
+      !echoes
 
 (** Join two alternative paths.  An echo consumed on one path only is both live
     and used afterwards, so neither using nor dropping it is accepted. *)
-let join_echoes s1 s2 =
-  let either _ a _ = Some a in
-  { live = Residues.union either s1.live s2.live;
-    used = Residues.union either s1.used s2.used }
+let join_echoes env r1 r2 =
+  let first a b = if Option.is_some a then a else b in
+  let rec join t tree1 tree2 =
+    match tree1, tree2 with
+    | Same s1, Same s2 ->
+      Same { live = first s1.live s2.live; used = first s1.used s2.used }
+    | _ ->
+      let fields = struct_fields env t in
+      Split (Env.union (fun field sub1 sub2 ->
+        Option.map (fun field_t -> join field_t sub1 sub2) (List.assoc_opt field fields)
+      ) (by_field env t tree1) (by_field env t tree2))
+  in
+  Ids.union (fun _ a b -> Some { a with tree = join a.owner_type a.tree b.tree }) r1 r2
 
 (** The type of field [field] of a value of type [t] *)
 let field_type env t field loc =
@@ -235,32 +296,76 @@ let field_type env t field loc =
     non-copyable echo in it is used twice.  A first use also consumes the live
     residue. *)
 let affine_use env name b path t loc =
-  List.iter (fun inner ->
-    let echo_t = List.fold_left (fun t field -> field_type env t field loc) t inner in
-    let path = path @ inner in
-    let key = (b.id, path) in
-    if Residues.mem key !echoes.used then
+  let use tree =
+    match find_echo env used t tree with
+    | Some (inner, _) ->
+      let echo_t = List.fold_left (fun t field -> field_type env t field loc) t inner in
       raise (TypeError (
         Printf.sprintf
           "echo value '%s' is affine and was already used; a non-copyable echo \
            (%s) may be projected/used at most once"
-          (format_path name path) (format_type echo_t),
-        loc));
-    echoes := { live = Residues.remove key !echoes.live;
-                used = Residues.add key loc !echoes.used }
-  ) (residues env t)
+          (format_path name (path @ inner)) (format_type echo_t),
+        loc))
+    | None -> Same { live = None; used = Some loc }
+  in
+  let rec use_at t tree = function
+    | [] -> use tree
+    | field :: rest ->
+      let use_field sub = use_at (field_type env t field loc) sub rest in
+      Split (Env.update field (Option.map use_field) (by_field env t tree))
+  in
+  if holds_echo env t then
+    echoes := Ids.update b.id
+      (Option.map (fun r -> { r with tree = use_at b.typ r.tree path })) !echoes
 
 (** Drop discipline: no residue may be live when control leaves the function. *)
-let check_nothing_dropped () =
-  match Residues.min_binding_opt !echoes.live with
-  | None -> ()
-  | Some (_, (name, loc)) ->
-    raise (TypeError (
-      Printf.sprintf
-        "non-copyable echo '%s' goes out of scope with its residue never \
-         consumed; project it (echo_visible/echo_witness) before it is \
-         dropped" name,
-      loc))
+let check_nothing_dropped env =
+  Ids.iter (fun _ r ->
+    match find_echo env live r.owner_type r.tree with
+    | None -> ()
+    | Some (path, loc) ->
+      raise (TypeError (
+        Printf.sprintf
+          "non-copyable echo '%s' goes out of scope with its residue never \
+           consumed; project it (echo_visible/echo_witness) before it is \
+           dropped" (format_path r.owner path),
+        loc))
+  ) !echoes
+
+(** Each iteration of a loop must leave every echo bound outside it in the state
+    it found it. *)
+let check_loop_keeps_echoes env before loc =
+  let rec check name t path tree1 tree2 =
+    match tree1, tree2 with
+    | Same s1, Same s2 ->
+      let name () = format_path name (List.rev_append path (an_echo_in env t)) in
+      (match s1.used, s2.used with
+       | None, Some use_loc ->
+         raise (TypeError (
+           Printf.sprintf
+             "non-copyable echo '%s' is used inside a loop body; it would be \
+              consumed on every iteration" (name ()),
+           use_loc))
+       | _ -> ());
+      if Option.is_some s2.live && Option.is_none s1.live then
+        raise (TypeError (
+          Printf.sprintf
+            "non-copyable echo '%s' is assigned inside a loop body without \
+             being consumed there; the next iteration would discard it" (name ()),
+          loc))
+    | _ ->
+      let fields = struct_fields env t and after = by_field env t tree2 in
+      Env.iter (fun field sub1 ->
+        match List.assoc_opt field fields, Env.find_opt field after with
+        | Some field_t, Some sub2 -> check name field_t (field :: path) sub1 sub2
+        | _ -> ()
+      ) (by_field env t tree1)
+  in
+  Env.iter (fun name b ->
+    match Ids.find_opt b.id before, Ids.find_opt b.id !echoes with
+    | Some r1, Some r2 -> check name b.typ [] r1.tree r2.tree
+    | _ -> ()
+  ) env.vars
 
 let next_id = ref 0
 
@@ -358,14 +463,14 @@ let check_reversible_amount name amount loc =
 
 (** Check two alternatives from the same entry state and join the results.  A
     path that returned contributes nothing to what follows. *)
-let check_alternatives (check1, returns1) (check2, returns2) =
+let check_alternatives env (check1, returns1) (check2, returns2) =
   let entry = !echoes in
   let r1 = check1 () in
   let after1 = !echoes in
   echoes := entry;
   let r2 = check2 () in
   if returns2 then echoes := after1
-  else if not returns1 then echoes := join_echoes after1 !echoes;
+  else if not returns1 then echoes := join_echoes env after1 !echoes;
   (r1, r2)
 
 (** [Some (x, path)] if the expression is the variable [x] or a field of it *)
@@ -483,7 +588,7 @@ let rec infer_expr env expr =
       raise (TypeError (
         Printf.sprintf "if condition must be bool, got %s" (format_type cond_t),
         expr.expr_loc));
-    let (then_t, else_t) = check_alternatives
+    let (then_t, else_t) = check_alternatives env
       ((fun () -> infer_expr env then_e), expr_returns then_e)
       ((fun () -> infer_expr env else_e), expr_returns else_e) in
     if not (types_equal then_t else_t) then
@@ -508,7 +613,7 @@ let rec infer_expr env expr =
         expr.expr_loc));
     (match arr_t with
      | TArray (elem_t, _) ->
-       if residues env elem_t <> [] then
+       if holds_echo env elem_t then
          raise (TypeError (
            "an element holding a non-copyable echo cannot be taken out of an \
             array: the echoes in the other elements would be lost",
@@ -532,15 +637,15 @@ let rec infer_expr env expr =
        (* The rest of a temporary is gone once one field has been read. *)
        let t = infer_expr env e in
        let field_t = field_type env t field expr.expr_loc in
-       List.iter (function
-         | first :: _ as path when first <> field ->
+       List.iter (fun (other, other_t) ->
+         if other <> field && holds_echo env other_t then
            raise (TypeError (
              Printf.sprintf
                "reading only '%s' discards the non-copyable echo in '%s'; bind \
-                the struct to a variable first" field (String.concat "." path),
+                the struct to a variable first" field
+               (String.concat "." (other :: an_echo_in env other_t)),
              expr.expr_loc))
-         | _ -> ()
-       ) (residues env t);
+       ) (struct_fields env t);
        field_t)
 
   | EStruct (name, field_inits) ->
@@ -607,7 +712,7 @@ let rec infer_expr env expr =
 (** A projection consumes the whole echo, so the side it does not return must
     not hold an echo that nobody has consumed. *)
 and check_projection env ~lost ~kept_by expr =
-  if residues env lost <> [] then
+  if holds_echo env lost then
     raise (TypeError (
       Printf.sprintf
         "this projection discards a value of type %s, which holds a \
@@ -626,8 +731,7 @@ and infer_operands env exprs =
     live_bind env "(unnamed)" b e.expr_loc;
     held := b.id :: !held;
     t) exprs in
-  echoes := { !echoes with
-    live = Residues.filter (fun (id, _) _ -> not (List.mem id !held)) !echoes.live };
+  echoes := List.fold_left (fun m id -> Ids.remove id m) !echoes !held;
   types
 
 (** Check statements and return updated environment *)
@@ -663,8 +767,8 @@ and check_stmt env stmt =
         stmt.stmt_loc));
     (* Overwrite discipline: reassigning a still-live non-copyable echo would
        silently discard its residue.  It must be consumed first. *)
-    if List.exists (fun path -> Residues.mem (b.id, path) !echoes.live)
-         (residues env b.typ) then
+    let still_live r = Option.is_some (find_echo env live b.typ r.tree) in
+    if Option.fold ~none:false ~some:still_live (Ids.find_opt b.id !echoes) then
       raise (TypeError (
         Printf.sprintf
           "reassigning '%s' would discard a non-copyable echo whose residue \
@@ -681,42 +785,21 @@ and check_stmt env stmt =
       raise (TypeError (
         Printf.sprintf "if condition must be bool, got %s" (format_type cond_t),
         stmt.stmt_loc));
-    ignore (check_alternatives
+    ignore (check_alternatives env
       ((fun () -> check_stmts env then_stmts), always_returns then_stmts)
       ((fun () -> check_stmts env else_stmts), always_returns else_stmts));
     env
 
   | SForRange (var, _, _, body_stmts) ->
-    (* The body runs any number of times, so each iteration must leave every
-       echo bound outside the loop in the state it found it. *)
     let before = !echoes in
     let body_env = bind env var (TPrim TI64) ~is_mutable:false stmt.stmt_loc in
     ignore (check_stmts body_env body_stmts);
-    Env.iter (fun name b ->
-      List.iter (fun path ->
-        let key = (b.id, path) in
-        match Residues.find_opt key !echoes.used with
-        | Some loc when not (Residues.mem key before.used) ->
-          raise (TypeError (
-            Printf.sprintf
-              "non-copyable echo '%s' is used inside a loop body; it would be \
-               consumed on every iteration" (format_path name path),
-            loc))
-        | _ ->
-          if Residues.mem key !echoes.live && not (Residues.mem key before.live) then
-            raise (TypeError (
-              Printf.sprintf
-                "non-copyable echo '%s' is assigned inside a loop body without \
-                 being consumed there; the next iteration would discard it"
-                (format_path name path),
-              stmt.stmt_loc))
-      ) (residues env b.typ)
-    ) env.vars;
+    check_loop_keeps_echoes env before stmt.stmt_loc;
     env
 
   | SExpr e ->
     let t = infer_expr env e in
-    if residues env t <> [] then
+    if holds_echo env t then
       raise (TypeError (
         Printf.sprintf
           "this statement discards a non-copyable echo (%s) whose residue was \
@@ -735,7 +818,7 @@ and check_stmt env stmt =
         Printf.sprintf "return: expected %s, got %s"
           (format_type env.return_type) (format_type t),
         stmt.stmt_loc));
-    check_nothing_dropped ();
+    check_nothing_dropped env;
     env
 
   | SSwap (a, b) ->
@@ -748,21 +831,11 @@ and check_stmt env stmt =
         stmt.stmt_loc));
     (* The residues change places, so their states do too: otherwise a used
        echo could be read again through the other name. *)
-    let exchange rename_a rename_b m =
-      let put key v m = match v with
-        | Some v -> Residues.add key v m
-        | None -> Residues.remove key m in
-      List.fold_left (fun m path ->
-        let ka = (ba.id, path) and kb = (bb.id, path) in
-        let va = Residues.find_opt ka m and vb = Residues.find_opt kb m in
-        put ka (Option.map (rename_a path) vb) (put kb (Option.map (rename_b path) va) m)
-      ) m (residues env ba.typ)
-    in
-    let rename name path (_, loc) = (format_path name path, loc) in
-    let same _ v = v in
-    echoes := {
-      live = exchange (rename a) (rename b) !echoes.live;
-      used = exchange same same !echoes.used };
+    (match Ids.find_opt ba.id !echoes, Ids.find_opt bb.id !echoes with
+     | Some ra, Some rb ->
+       echoes := Ids.add ba.id { ra with tree = rb.tree }
+           (Ids.add bb.id { rb with tree = ra.tree } !echoes)
+     | _ -> ());
     env
 
   | SIncr (name, delta) | SDecr (name, delta) ->
@@ -823,7 +896,7 @@ let rec check_const_expr expr =
 (** Type check a complete program *)
 let typecheck_program program =
   let diags = create_diagnostics () in
-  echoes := no_echoes;
+  echoes := Ids.empty;
 
   try
     (* First pass: collect struct definitions *)
@@ -833,7 +906,7 @@ let typecheck_program program =
         { env with structs = Env.add name fields env.structs }
       | _ -> env
     ) empty_env program.declarations in
-    let env = find_struct_residues env in
+    let env = find_echo_fields env in
 
     (* Second pass: collect function signatures *)
     let env = List.fold_left (fun env decl ->
@@ -865,7 +938,7 @@ let typecheck_program program =
     List.iter (fun decl ->
       match decl.decl_desc with
       | DFunction { name; params; body; return_type } ->
-        echoes := no_echoes;
+        echoes := Ids.empty;
         let fn_env = List.fold_left (fun env (param_name, param_type) ->
           bind env param_name param_type ~is_mutable:true decl.decl_loc
         ) { env with return_type } params in
@@ -877,7 +950,7 @@ let typecheck_program program =
                 "function %s must return %s, but can reach its end without returning"
                 name (format_type return_type),
               decl.decl_loc));
-          check_nothing_dropped ()
+          check_nothing_dropped env
         end
       | _ -> ()
     ) program.declarations;
