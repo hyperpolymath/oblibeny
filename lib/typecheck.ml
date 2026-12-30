@@ -367,6 +367,19 @@ let check_loop_keeps_echoes env before loc =
     | _ -> ()
   ) env.vars
 
+(** Raise unless every struct named in the type [t] is declared.  [what] says where
+    the type is written, because [loc] is the nearest location the AST has. *)
+let rec check_declared env what t loc =
+  let check t = check_declared env what t loc in
+  match t with
+  | TPrim _ | TTrace -> ()
+  | TArray (t, _) | TRef t -> check t
+  | TFun (args, ret) -> List.iter check args; check ret
+  | TEcho (a, b) -> check a; check b
+  | TStruct name ->
+    if not (Env.mem name env.structs) then
+      raise (TypeError (Printf.sprintf "%s: undefined type: %s" what name, loc))
+
 let next_id = ref 0
 
 (** Bind [name] in [env], hiding any earlier binding of the same name *)
@@ -739,6 +752,7 @@ and check_stmts env stmts =
   List.fold_left check_stmt env stmts
 
 and check_let env name type_ann init_expr ~is_mutable loc =
+  Option.iter (fun t -> check_declared env ("let " ^ name) t loc) type_ann;
   let init_t = infer_expr env init_expr in
   let declared_t = Option.value type_ann ~default:init_t in
   if not (types_equal declared_t init_t) then
@@ -907,6 +921,22 @@ let typecheck_program program =
       | _ -> env
     ) empty_env program.declarations in
     let env = find_echo_fields env in
+
+    (* Structs may refer to later ones, so types are checked once all are known.
+       [check_let] does the same for annotations inside function bodies. *)
+    List.iter (fun { decl_desc; decl_loc = loc } ->
+      match decl_desc with
+      | DFunction { name; params; return_type; _ } ->
+        List.iter (fun (param, t) ->
+          check_declared env (Printf.sprintf "parameter %s of function %s" param name) t loc
+        ) params;
+        check_declared env (Printf.sprintf "return type of function %s" name) return_type loc
+      | DStruct { name; fields } ->
+        List.iter (fun (field, t) ->
+          check_declared env (Printf.sprintf "field %s of struct %s" field name) t loc
+        ) fields
+      | DConst { name; typ; _ } -> check_declared env ("const " ^ name) typ loc
+    ) program.declarations;
 
     (* Second pass: collect function signatures *)
     let env = List.fold_left (fun env decl ->
