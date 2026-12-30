@@ -325,26 +325,40 @@ It is tracked by its path, such as `b.e`:
 Enforced by: `lib/typecheck.ml` (`is_copyable`, `TStruct` case; `holds_echo`) +
 Pinned by: the _echo in a struct_ conformance tests
 
-=== A3 — Arrays Are Non-Copyable
+=== A3 — Arrays Make an Echo Non-Copyable
 
-*Array types are non-copyable.*
+*An array type counts as non-copyable when deciding whether an echo is copyable (E1, A5).*
 
-An array binding is affine.
-Arrays may not be implicitly duplicated.
+So `echo[[T; N], B]` and `echo[A, [T; N]]` are non-copyable for every element type `T`.
 
-*[ENFORCED]* +
-Enforced by: `src/typechecker.ml`
+This does not restrict the array itself.
+An array whose elements hold no non-copyable echo may be used any number of times, or not at all.
 
-=== A4 — Trace, Ref, and Fun Types Are Non-Copyable
+An array whose elements hold a non-copyable echo must be consumed exactly once, as a whole.
+Indexing it is rejected, because the echoes in the other elements would be lost.
 
-*The `Trace`, `Ref`, and `Fun` types are non-copyable.*
-
-`Trace` is non-copyable to preserve the append-only, single-owner property of the audit log.
-`Ref` is non-copyable to enforce single-owner semantics for mutable references.
-`Fun` (function values) are non-copyable in the constrained form.
+The language has no array literals yet, so arrays only appear as types, such as
+those of parameters and struct fields.
 
 *[ENFORCED]* +
-Enforced by: `src/typechecker.ml`
+Enforced by: `lib/typecheck.ml` (`is_copyable`, `TArray` case; `holds_echo`; `EIndex`) +
+Pinned by: the _echo and arrays_ conformance test
+
+=== A4 — Trace, Reference and Function Types Make an Echo Non-Copyable
+
+*Trace, reference and function types count as non-copyable when deciding whether an echo is copyable (E1, A5).*
+
+No program can use this rule yet, because the grammar has no syntax for these types.
+`&T`, `&mut T` and `fn(T) -> R` are syntax errors, and `Trace` is read as the name of a struct.
+The types exist only inside the compiler (`TTrace`, `TRef`, `TFun`).
+
+The contract does not give these values a single owner.
+Whoever adds syntax for one of these types must decide how its values may be used, and
+extend `holds_echo`, which does not look for echoes inside them.
+
+*[ENFORCED]* +
+Enforced by: `lib/typecheck.ml` (`is_copyable`; `TTrace`, `TRef` and `TFun` cases) +
+Pinned by: the _echo and types without syntax_ conformance test
 
 === A5 — Echo Copyability Derives from Contents
 
@@ -487,8 +501,8 @@ and the source responsible for enforcement.
 |E7 |SEMANTIC |`docs/specs/echo-6a2.adoc` |Design intent; no proof check
 |A1 |ENFORCED |`src/typechecker.ml` |`is_copyable` primitive cases
 |A2 |ENFORCED |`lib/typecheck.ml` |`is_copyable (TStruct _) = false`; echoes in fields via `holds_echo`
-|A3 |ENFORCED |`src/typechecker.ml` |`is_copyable ArrayType = false`
-|A4 |ENFORCED |`src/typechecker.ml` |`is_copyable {Trace,Ref,Fun} = false`
+|A3 |ENFORCED |`lib/typecheck.ml` |`is_copyable (TArray _) = false`; echoes in elements via `holds_echo`
+|A4 |ENFORCED |`lib/typecheck.ml` |`is_copyable` is false for `TTrace`, `TRef` and `TFun`; no syntax for them yet
 |A5 |ENFORCED |`src/typechecker.ml` |`is_copyable TEcho` derived case
 |A6 |ENFORCED |`src/typechecker.ml` |Loop body affinity check
 |T1 |SEMANTIC |`src/types.ml`, `src/evaluator.ml` |No delete/modify on trace

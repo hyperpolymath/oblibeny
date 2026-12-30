@@ -920,8 +920,6 @@ let test_echo_field_types () =
   rejects "a struct still makes an echo non-copyable (contract A2)"
     ("struct S { n: i64 } " ^ main "let e = echo(S { n: 1 }, 1); \
                                     return echo_visible(e) + echo_visible(e);");
-  rejects "an array element would leave the others behind"
-    (boxed "fn f(a: [Box; 2]) -> i64 { return take(a[0]); } fn main() -> () { }");
   accepts "a copyable echo in a field is unrestricted"
     "struct C { e: echo[i64, i64] } fn main() -> i64 { let c = C { e: echo(1, 2) }; \
      return echo_visible(c.e) + echo_witness(c.e); }";
@@ -930,6 +928,54 @@ let test_echo_field_types () =
   rejects "a struct reached through one that mentions itself still holds its echo"
     (cargo "struct A { b: B, e: echo[Cargo, i64] } struct B { a: A } \
             fn f(b: B) -> () { } fn main() -> () { }")
+
+(* Contract A3.  There are no array literals yet, so arrays are parameters here
+   and the programs are only checked. *)
+let test_echo_and_arrays () =
+  let f signature body =
+    boxed (Printf.sprintf "fn f(%s { %s } fn main() -> () { }" signature body) in
+  accepts "an array without an echo may be reused"
+    (f "a: [i64; 2]) -> i64"
+       "let b = a; let mut s = a[0] + b[1]; for i in 0..2 { s = s + a[i]; } return s;");
+  accepts "an array without an echo may be dropped" (f "a: [i64; 2]) -> i64" "return 0;");
+  accepts "an array of copyable echoes may be reused"
+    (f "a: [echo[i64, i64]; 2]) -> i64" "return echo_visible(a[0]) + echo_visible(a[0]);");
+  accepts "an echo of an array, used once"
+    (f "e: echo[[i64; 2], i64]) -> i64" "return echo_visible(e);");
+  rejects "an array as witness makes an echo non-copyable"
+    (f "e: echo[[i64; 2], i64]) -> i64" "return echo_visible(e) + echo_visible(e);");
+  rejects "an array as visible side makes an echo non-copyable"
+    (f "e: echo[i64, [i64; 2]]) -> i64" "return echo_witness(e) + echo_witness(e);");
+  accepts "an array holding echoes may be passed on"
+    (f "a: [Box; 2]) -> [Box; 2]" "return a;");
+  rejects "an array holding echoes may not be dropped" (f "a: [Box; 2]) -> i64" "return 0;");
+  rejects "an array holding echoes may not be used twice"
+    ("struct Two { x: [Box; 2], y: [Box; 2] } "
+     ^ f "a: [Box; 2]) -> Two" "return Two { x: a, y: a };");
+  rejects "taking one element would lose the others"
+    (f "a: [Box; 2]) -> i64" "return take(a[0]);")
+
+(* Contract A4.  The grammar cannot produce these types, so the rule is tested
+   on the types themselves.  If a syntax check here starts to fail, the contract
+   and [Typecheck.holds_echo] need another look. *)
+let test_echo_and_types_without_syntax () =
+  let i64 = Ast.TPrim Ast.TI64 in
+  let non_copyable msg t =
+    Alcotest.(check bool) (msg ^ " as witness") false (Typecheck.is_copyable (TEcho (t, i64)));
+    Alcotest.(check bool) (msg ^ " as visible side") false (Typecheck.is_copyable (TEcho (i64, t))) in
+  non_copyable "trace" Ast.TTrace;
+  non_copyable "reference" (Ast.TRef i64);
+  non_copyable "function" (Ast.TFun ([ i64 ], i64));
+  let param t = Printf.sprintf "fn f(x: %s) -> () { } fn main() -> () { }" t in
+  List.iter (fun t ->
+    match Parse.parse_string (param t) with
+    | Ok _ -> Alcotest.failf "%s has syntax now" t
+    | Error _ -> ()
+  ) [ "&i64"; "&mut i64"; "fn(i64) -> i64" ];
+  match (parse_ok (param "Trace")).declarations with
+  | { decl_desc = DFunction { params = [ (_, t) ]; _ }; _ } :: _ ->
+    Alcotest.(check bool) "Trace names a struct" true (t = Ast.TStruct "Trace")
+  | _ -> Alcotest.fail "expected a function with one parameter"
 
 (* A value of type S60 would hold 2^60 echoes, so they can never be listed. *)
 let test_echo_deeply_nested_structs () =
@@ -1000,6 +1046,8 @@ let () =
       Alcotest.test_case "echo in a struct: swap and loops" `Quick test_echo_field_swap_and_loops;
       Alcotest.test_case "echo projection keeps a nested echo" `Quick test_echo_projection_keeps_residue;
       Alcotest.test_case "echo in deeply nested structs" `Quick test_echo_deeply_nested_structs;
+      Alcotest.test_case "echo and arrays" `Quick test_echo_and_arrays;
+      Alcotest.test_case "echo and types without syntax" `Quick test_echo_and_types_without_syntax;
       Alcotest.test_case "echo in a struct: types" `Quick test_echo_field_types;
     ];
     "parsing", [
