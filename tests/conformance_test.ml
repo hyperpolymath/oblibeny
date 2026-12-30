@@ -637,6 +637,32 @@ let test_struct_literals () =
   rejects "field given twice"
     "struct P { a: i64 } fn main() -> () { let p = P { a: 1, a: 2 }; }"
 
+let test_undeclared_types () =
+  let main = " fn main() -> () { }" in
+  let undeclared where src =
+    match Typecheck.typecheck_program (parse_ok src) with
+    | Ok () -> Alcotest.failf "%s: accepted" where
+    | Error { items = d :: _ } ->
+      Alcotest.(check string) where (where ^ ": undefined type: Nope") d.message
+    | Error { items = [] } -> Alcotest.failf "%s: no diagnostic" where in
+  undeclared "parameter t of function g" ("fn g(t: Nope) -> () { }" ^ main);
+  undeclared "parameter t of function f" ("fn f(t: Nope) -> Nope { return t; }" ^ main);
+  undeclared "return type of function f" ("fn f() -> Nope { return 1; }" ^ main);
+  undeclared "field a of struct S" ("struct S { a: Nope }" ^ main);
+  undeclared "const A" ("const A: Nope = 1;" ^ main);
+  undeclared "let x" "fn main() -> () { let x: Nope = 1; }";
+  undeclared "let x" "fn main() -> () { let mut x: Nope = 1; }";
+  undeclared "let x" "fn main() -> () { for i in 0..3 { if true { } else { let x: Nope = 1; } } }";
+  undeclared "let x" "fn main() -> () { let y = { let x: Nope = 1; 2 }; }";
+  List.iter (fun t ->
+    undeclared "parameter t of function g" (Printf.sprintf "fn g(t: %s) -> () { }%s" t main)
+  ) [ "[Nope]"; "[Nope; 2]"; "echo[Nope, i64]"; "echo[i64, Nope]"; "echo[i64, [[Nope]; 2]]" ];
+  undeclared "field a of struct S"
+    ("struct S { a: Nope } struct S { a: i64 }" ^ main);
+  accepts "a type may be declared after every use of it"
+    "fn f(x: [S], y: echo[i64, i64]) -> S { let s: S = S { n: 1 }; return s; } \
+     struct T { s: S, t: T } struct S { n: i64 } fn main() -> () { }"
+
 let test_main_has_no_parameters () =
   rejects "nothing supplies them" "fn main(n: i64) -> i64 { return n; }"
 
@@ -786,6 +812,12 @@ let type_error_at msg expected src =
 let test_type_error_location () =
   type_error_at "expression" (3, 11) "fn main() -> () {\n  let x = 1;\n  let y = x + true;\n}";
   type_error_at "statement" (3, 3) "fn main() -> () {\n  let x = 1;\n  x = 2;\n}";
+  type_error_at "undeclared type in a signature: the function" (2, 1)
+    "struct S { n: i64 }\nfn f(\n  t: Nope) -> () { }\nfn main() -> () { }";
+  type_error_at "undeclared type in a struct: the struct" (2, 1)
+    "fn main() -> () { }\nstruct S {\n  a: Nope }";
+  type_error_at "undeclared type in an annotation: the let" (2, 3)
+    "fn main() -> () {\n  let x: Nope = 1;\n}";
   type_error_at "a bad condition is reported at its if" (4, 8)
     "/* a\n b */ fn main() -> () { // c\n  if true { }\n  else if (1) { }\n}"
 
@@ -990,6 +1022,7 @@ let () =
       Alcotest.test_case "let is immutable" `Quick test_immutable_let;
       Alcotest.test_case "blocks have their own scope" `Quick test_block_scope;
       Alcotest.test_case "struct literals" `Quick test_struct_literals;
+      Alcotest.test_case "undeclared types" `Quick test_undeclared_types;
       Alcotest.test_case "main has no parameters" `Quick test_main_has_no_parameters;
       Alcotest.test_case "linear echo: swap" `Quick test_echo_linear_swap;
       Alcotest.test_case "linear echo: early return" `Quick test_echo_linear_return;

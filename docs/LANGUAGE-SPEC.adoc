@@ -76,7 +76,9 @@ fn main() -> () {
 
 * Arrays: `+[T; N]+` where N is a compile-time constant
 * References: `+&T+`, `+&mut T+`
-* Structs: Named product types
+* Structs: Named product types. A struct may be declared before or after it is
+used, but any other type name is an error, including `+Trace+` (3.3), which
+programs cannot write
 * Functions: `+fn(T1, T2) -> R+`
 
 ==== 3.3 Special Types
