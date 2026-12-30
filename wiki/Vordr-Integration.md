@@ -21,7 +21,7 @@ Every `obli-pkg` operation creates a trace entry:
 ```scheme
 ;; Example trace entry
 (trace
-  (id "550e8400-e29b-41d4-a716-446655440000")
+  (id "019c2d5a-3ed8-8022-a2cb-5ee730db81d6")
   (timestamp "2026-02-05T10:30:15Z")
   (operation "install")
   (package "hello-1.0.0.zpkg")
@@ -36,7 +36,7 @@ Every `obli-pkg` operation creates a trace entry:
     (ed448 "VALID")
     (sphincs "VALID")))
   (reversible true)
-  (rollback-id "550e8400-e29b-41d4-a716-446655440000"))
+  (rollback-id "019c2d5a-3ed8-8022-a2cb-5ee730db81d6"))
 ```
 
 ### 2. Package Database
@@ -54,7 +54,7 @@ Tracks all installed packages:
     ("/usr/bin/hello" "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d")
     ("/usr/share/doc/hello/README.md" "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d")))
   (dependencies ())
-  (trace-id "550e8400-e29b-41d4-a716-446655440000"))
+  (trace-id "019c2d5a-3ed8-8022-a2cb-5ee730db81d6"))
 ```
 
 ### 3. File-Level Change Tracking
@@ -289,7 +289,7 @@ pub fn generateComplianceReport(start: Date, end: Date) !Report {
 ;; Full trace example
 (trace
   ;; Identity
-  (id "550e8400-e29b-41d4-a716-446655440000")
+  (id "019c2d5a-3ed8-8022-a2cb-5ee730db81d6")
   (timestamp "2026-02-05T10:30:15Z")
   (operation "install")  ; or "remove", "upgrade"
 
@@ -329,7 +329,7 @@ pub fn generateComplianceReport(start: Date, end: Date) !Report {
 
   ;; Reversibility
   (reversible true)
-  (rollback-script "/var/lib/obli-pkg/rollback/550e8400.obl")
+  (rollback-script "/var/lib/obli-pkg/rollback/019c2d5a.obl")
   (dependencies-before ())
   (dependencies-after ()))
 ```
