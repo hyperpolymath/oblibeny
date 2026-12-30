@@ -955,6 +955,28 @@ let test_echo_and_arrays () =
   rejects "taking one element would lose the others"
     (f "a: [Box; 2]) -> i64" "return take(a[0]);")
 
+(* Contract A4.  The grammar cannot produce these types, so the rule is tested
+   on the types themselves.  If a syntax check here starts to fail, the contract
+   and [Typecheck.holds_echo] need another look. *)
+let test_echo_and_types_without_syntax () =
+  let i64 = Ast.TPrim Ast.TI64 in
+  let non_copyable msg t =
+    Alcotest.(check bool) (msg ^ " as witness") false (Typecheck.is_copyable (TEcho (t, i64)));
+    Alcotest.(check bool) (msg ^ " as visible side") false (Typecheck.is_copyable (TEcho (i64, t))) in
+  non_copyable "trace" Ast.TTrace;
+  non_copyable "reference" (Ast.TRef i64);
+  non_copyable "function" (Ast.TFun ([ i64 ], i64));
+  let param t = Printf.sprintf "fn f(x: %s) -> () { } fn main() -> () { }" t in
+  List.iter (fun t ->
+    match Parse.parse_string (param t) with
+    | Ok _ -> Alcotest.failf "%s has syntax now" t
+    | Error _ -> ()
+  ) [ "&i64"; "&mut i64"; "fn(i64) -> i64" ];
+  match (parse_ok (param "Trace")).declarations with
+  | { decl_desc = DFunction { params = [ (_, t) ]; _ }; _ } :: _ ->
+    Alcotest.(check bool) "Trace names a struct" true (t = Ast.TStruct "Trace")
+  | _ -> Alcotest.fail "expected a function with one parameter"
+
 (* A value of type S60 would hold 2^60 echoes, so they can never be listed. *)
 let test_echo_deeply_nested_structs () =
   let level i = Printf.sprintf "struct S%d { a: S%d, b: S%d } " i (i - 1) (i - 1) in
@@ -1025,6 +1047,7 @@ let () =
       Alcotest.test_case "echo projection keeps a nested echo" `Quick test_echo_projection_keeps_residue;
       Alcotest.test_case "echo in deeply nested structs" `Quick test_echo_deeply_nested_structs;
       Alcotest.test_case "echo and arrays" `Quick test_echo_and_arrays;
+      Alcotest.test_case "echo and types without syntax" `Quick test_echo_and_types_without_syntax;
       Alcotest.test_case "echo in a struct: types" `Quick test_echo_field_types;
     ];
     "parsing", [
