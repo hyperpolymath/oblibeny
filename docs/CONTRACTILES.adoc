@@ -325,15 +325,24 @@ It is tracked by its path, such as `b.e`:
 Enforced by: `lib/typecheck.ml` (`is_copyable`, `TStruct` case; `holds_echo`) +
 Pinned by: the _echo in a struct_ conformance tests
 
-=== A3 — Arrays Are Non-Copyable
+=== A3 — Arrays Make an Echo Non-Copyable
 
-*Array types are non-copyable.*
+*An array type counts as non-copyable when deciding whether an echo is copyable (E1, A5).*
 
-An array binding is affine.
-Arrays may not be implicitly duplicated.
+So `echo[[T; N], B]` and `echo[A, [T; N]]` are non-copyable for every element type `T`.
+
+This does not restrict the array itself.
+An array whose elements hold no non-copyable echo may be used any number of times, or not at all.
+
+An array whose elements hold a non-copyable echo must be consumed exactly once, as a whole.
+Indexing it is rejected, because the echoes in the other elements would be lost.
+
+The language has no array literals yet, so arrays only appear as types, such as
+those of parameters and struct fields.
 
 *[ENFORCED]* +
-Enforced by: `src/typechecker.ml`
+Enforced by: `lib/typecheck.ml` (`is_copyable`, `TArray` case; `holds_echo`; `EIndex`) +
+Pinned by: the _echo and arrays_ conformance test
 
 === A4 — Trace, Ref, and Fun Types Are Non-Copyable
 
@@ -487,7 +496,7 @@ and the source responsible for enforcement.
 |E7 |SEMANTIC |`docs/specs/echo-6a2.adoc` |Design intent; no proof check
 |A1 |ENFORCED |`src/typechecker.ml` |`is_copyable` primitive cases
 |A2 |ENFORCED |`lib/typecheck.ml` |`is_copyable (TStruct _) = false`; echoes in fields via `holds_echo`
-|A3 |ENFORCED |`src/typechecker.ml` |`is_copyable ArrayType = false`
+|A3 |ENFORCED |`lib/typecheck.ml` |`is_copyable (TArray _) = false`; echoes in elements via `holds_echo`
 |A4 |ENFORCED |`src/typechecker.ml` |`is_copyable {Trace,Ref,Fun} = false`
 |A5 |ENFORCED |`src/typechecker.ml` |`is_copyable TEcho` derived case
 |A6 |ENFORCED |`src/typechecker.ml` |Loop body affinity check
